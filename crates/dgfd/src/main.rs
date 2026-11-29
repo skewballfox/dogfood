@@ -1,0 +1,475 @@
+//! `dgfd`: the command line for dogfood.
+//!
+//! This binary only resolves the environment (XDG paths, config, working
+//! directory), parses flags and renders results; the work happens in the
+//! `dogfood` library.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use dogfood::journal::{StopReason, UpdateOptions};
+use dogfood::{Config, Dogfood, Event, Outcome, Paths, ResumeOptions, StartRequest, Strategy};
+
+/// Keep chained cross-repo Rust work (A <- B <- C) in step.
+#[derive(Parser)]
+#[command(name = "dgfd", version, about)]
+struct Cli {
+    /// Run as if started in this directory.
+    #[arg(short = 'C', global = true, value_name = "DIR")]
+    dir: Option<PathBuf>,
+    /// Log more (-v debug, -vv trace).
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start work here against a parent project's branch.
+    Start {
+        /// The parent: a path, or the name of a clone in a search root.
+        #[arg(short, long)]
+        parent: String,
+        /// The parent's branch to build against.
+        #[arg(short = 'b', long = "parent-branch")]
+        parent_branch: String,
+        /// The branch to create here (default: `dgfd/<parent-branch>`).
+        branch: Option<String>,
+        /// Leave the repinned manifests uncommitted.
+        #[arg(long)]
+        no_commit: bool,
+        /// Skip checking the build against the parent's local clone.
+        #[arg(long)]
+        no_check: bool,
+    },
+    /// Bring the whole chain up to date with each project's main branch,
+    /// parents first; then repin, commit and push.
+    Update {
+        /// Continue a stopped update. A rebase or merge it stopped in is
+        /// carried on once its conflicts are resolved and `git add`ed.
+        #[arg(long = "continue", conflicts_with_all = ["rebase", "merge", "dry_run", "pin_only"])]
+        resume: bool,
+        /// Stop once everything checks, before repinning, committing and
+        /// pushing; `--continue` later publishes. Nothing is repinned before
+        /// it's pushed, so dependents keep resolving. With `--continue`:
+        /// pause before publishing again (refused once a project is pushed).
+        #[arg(long)]
+        no_push: bool,
+        /// Always rebase.
+        #[arg(long, conflicts_with = "merge")]
+        rebase: bool,
+        /// Always merge.
+        #[arg(long)]
+        merge: bool,
+        /// Leave each branch where it is, without bringing it up to date
+        /// with its main branch: only check, repin, commit and push.
+        #[arg(long, conflicts_with_all = ["rebase", "merge"])]
+        pin_only: bool,
+        /// Show what would happen; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Abort the update in progress, resetting every project.
+    Abort {
+        /// Discard uncommitted changes too.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show the chain and how each project stands.
+    Status,
+    /// Record that this project builds against a parent's local clone.
+    Link {
+        /// The parent: a path, or the name of a clone in a search root.
+        #[arg(short, long)]
+        parent: String,
+    },
+    /// Forget a link recorded by `start` or `link`.
+    Unlink {
+        /// The parent: a path, or the name of a clone in a search root.
+        #[arg(short, long)]
+        parent: String,
+    },
+    /// Print where configuration and state live.
+    Paths,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let filter = match cli.verbose {
+        0 => "warn",
+        1 => "dogfood=debug,dgfd=debug",
+        _ => "trace",
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("DGFD_LOG")
+                .unwrap_or_else(|_| filter.into()),
+        )
+        .with_writer(std::io::stderr)
+        .without_time()
+        .init();
+    match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    let paths = Paths::from_env(|k| std::env::var_os(k))?;
+    let mut config = Config::load(&paths.config_file())?;
+    if config.search_roots.is_empty()
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let workspace = PathBuf::from(home).join("Workspace");
+        if workspace.is_dir() {
+            config.search_roots.push(workspace);
+        }
+    }
+    let cwd = match cli.dir {
+        Some(d) => d,
+        None => std::env::current_dir().context("reading the working directory")?,
+    };
+    let strategy_default = config.strategy;
+    let mut dogfood = Dogfood::new(config, paths)?;
+
+    match cli.command {
+        Command::Start {
+            parent,
+            parent_branch,
+            branch,
+            no_commit,
+            no_check,
+        } => start(
+            &mut dogfood,
+            &StartRequest {
+                child: cwd,
+                parent,
+                parent_branch,
+                branch,
+                commit: !no_commit,
+                check: !no_check,
+            },
+        ),
+        Command::Update {
+            resume,
+            no_push,
+            rebase,
+            merge,
+            pin_only,
+            dry_run,
+        } => {
+            let strategy = if rebase {
+                Strategy::Rebase
+            } else if merge {
+                Strategy::Merge
+            } else {
+                strategy_default
+            };
+            let run = if dry_run {
+                UpdateRun::DryRun { strategy, pin_only }
+            } else if resume {
+                UpdateRun::Continue(ResumeOptions { push: !no_push })
+            } else {
+                UpdateRun::Start(UpdateOptions {
+                    strategy,
+                    push: !no_push,
+                    integrate: !pin_only,
+                })
+            };
+            update(&dogfood, &cwd, run)
+        }
+        Command::Abort { force } => abort(&dogfood, &cwd, force),
+        Command::Status => {
+            print_status(&dogfood.status(&cwd, strategy_default)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Link { parent } => {
+            let link = dogfood.link(&cwd, &parent)?;
+            println!(
+                "{} now builds against {}",
+                link.child.display(),
+                link.parent.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Unlink { parent } => {
+            if dogfood.unlink(&cwd, &parent)? {
+                println!("link removed");
+            } else {
+                println!("there was no such link");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Paths => {
+            println!("config:   {}", dogfood.paths.config_file().display());
+            println!("registry: {}", dogfood.paths.registry_file().display());
+            println!(
+                "journals: {}",
+                dogfood.paths.state_dir.join("updates").display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// What `dgfd update` was asked to do.
+#[derive(Clone, Copy)]
+enum UpdateRun {
+    /// Show what an update would do.
+    DryRun { strategy: Strategy, pin_only: bool },
+    /// Continue the stopped update.
+    Continue(ResumeOptions),
+    /// Start a new update.
+    Start(UpdateOptions),
+}
+
+fn update(dogfood: &Dogfood, cwd: &Path, run: UpdateRun) -> Result<ExitCode> {
+    let mut print = |e: Event| println!("{}", describe(&e));
+    let outcome = match run {
+        UpdateRun::DryRun { strategy, pin_only } => {
+            let mut status = dogfood.status(cwd, strategy)?;
+            if pin_only {
+                // Nothing is integrated, so no branch would be rebased or merged.
+                status.projects.iter_mut().for_each(|p| p.plan = None);
+            }
+            print_status(&status);
+            return Ok(ExitCode::SUCCESS);
+        }
+        UpdateRun::Continue(options) => dogfood.resume_with(cwd, options, &mut print)?,
+        UpdateRun::Start(options) => dogfood.update(cwd, options, &mut print)?,
+    };
+    Ok(render_outcome(&outcome, dogfood.config.resolve_lockfiles))
+}
+
+fn start(dogfood: &mut Dogfood, request: &StartRequest) -> Result<ExitCode> {
+    let report = dogfood.start(request)?;
+    println!(
+        "on new branch `{}`, building against {} @ {}",
+        report.branch,
+        report.url,
+        short(&report.rev)
+    );
+    if report.repinned > 0 {
+        println!(
+            "repinned {} dependency entr{}",
+            report.repinned,
+            if report.repinned == 1 { "y" } else { "ies" }
+        );
+    }
+    if !report.patched.is_empty() {
+        println!(
+            "patched crates.io packages to the fork: {}",
+            report.patched.join(", ")
+        );
+    }
+    if !report.parent_pushed {
+        println!(
+            "note: {} isn't pushed at that commit yet; the pins resolve for others once it is",
+            report.parent_root.display()
+        );
+    }
+    if let Some(sha) = &report.committed {
+        println!("committed {}", short(sha));
+    }
+    if let Some(check) = &report.check {
+        if check.success {
+            println!("check passed against the local clone");
+        } else {
+            println!(
+                "check failed against the local clone:\n{}",
+                check.diagnostics()
+            );
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn abort(dogfood: &Dogfood, cwd: &Path, force: bool) -> Result<ExitCode> {
+    let report = dogfood.abort(cwd, force)?;
+    if report.reset.is_empty() {
+        println!("aborted; nothing needed resetting");
+    } else {
+        println!("aborted; reset {}", report.reset.join(", "));
+    }
+    for (project, remote, branch) in &report.already_pushed {
+        println!(
+            "note: {project} was already pushed to {remote}/{branch}; abort doesn't undo that"
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..10).unwrap_or(sha)
+}
+
+fn describe(e: &Event) -> String {
+    match e {
+        Event::Discovered { projects } => format!("chain: {}", projects.join(" -> ")),
+        Event::Fetching { project, remote } => format!("[{project}] fetching {remote}"),
+        Event::UpToDate { project } => format!("[{project}] already up to date"),
+        Event::Integrating {
+            project,
+            strategy,
+            onto,
+            reason,
+        } => {
+            let verb = if *strategy == Strategy::Merge {
+                "merging"
+            } else {
+                "rebasing onto"
+            };
+            format!("[{project}] {verb} {onto} ({reason})")
+        }
+        Event::Checking {
+            project,
+            patched: 0,
+        } => format!("[{project}] checking"),
+        Event::Checking { project, patched } => {
+            format!("[{project}] checking with {patched} package(s) patched to local clones")
+        }
+        Event::Checked { project } => format!("[{project}] check passed"),
+        Event::LockfileResolved { project, path } => {
+            format!("[{project}] resolved the conflict in {}", path.display())
+        }
+        Event::FormattingResolved {
+            project,
+            path,
+            took,
+        } => {
+            let took = match took {
+                dogfood::fmtmerge::Side::Ours => "ours",
+                dogfood::fmtmerge::Side::Theirs => "theirs",
+            };
+            format!(
+                "[{project}] resolved {}: the other side only reformatted it, so it took {took}",
+                path.display()
+            )
+        }
+        Event::Repinned { project, parents } => {
+            format!("[{project}] repinned {}", parents.join(", "))
+        }
+        Event::Committed {
+            project,
+            sha,
+            message,
+        } => format!("[{project}] committed {} {message}", short(sha)),
+        Event::Pushed {
+            project,
+            remote,
+            branch,
+            forced,
+        } => {
+            format!(
+                "[{project}] pushed {remote}/{branch}{}",
+                if *forced { " (with lease)" } else { "" }
+            )
+        }
+        Event::Signed { project, commits } => format!("[{project}] signed {commits} commit(s)"),
+        Event::AlreadyPushed { project } => format!("[{project}] already pushed"),
+    }
+}
+
+fn render_outcome(outcome: &Outcome, resolve_lockfiles: bool) -> ExitCode {
+    match outcome {
+        Outcome::Finished { published } => {
+            println!("done:");
+            for (project, sha) in published {
+                println!("  {project} @ {}", short(sha));
+            }
+            ExitCode::SUCCESS
+        }
+        Outcome::Stopped { project, reason } => {
+            match reason {
+                StopReason::Paused => {
+                    println!("everything checks; stopped before publishing (--no-push)");
+                    println!(
+                        "nothing is repinned, committed or pushed: each child still pins \
+                         what its parents last pushed"
+                    );
+                    println!("run `dgfd update --continue` to repin, commit and push");
+                    return ExitCode::SUCCESS;
+                }
+                StopReason::Conflict { files } => {
+                    println!("conflicts in {project}:");
+                    for f in files {
+                        println!("  {}", f.display());
+                    }
+                    if resolve_lockfiles && files.iter().any(|f| f.ends_with("Cargo.lock")) {
+                        // Left because a manifest conflicts too.
+                        println!(
+                            "resolve and `git add` the other files; `dgfd update --continue` \
+                             then settles Cargo.lock and finishes the rebase or merge"
+                        );
+                    } else {
+                        println!(
+                            "resolve and `git add` them; `dgfd update --continue` then \
+                             finishes the rebase or merge"
+                        );
+                    }
+                }
+                StopReason::CheckFailed { diagnostics } => {
+                    println!("{project} doesn't build against its updated parents:\n{diagnostics}");
+                }
+                StopReason::SigningFailed { message } => {
+                    println!("{project}: signing failed:\n{message}");
+                    println!(
+                        "the commits are made and only need signing: unlock your signing key, then continue"
+                    );
+                }
+                StopReason::Failed { message } => println!("{project}: {message}"),
+            }
+            println!("\nstart at {project}");
+            println!("then `dgfd update --continue`, or `dgfd abort` to undo the update");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn print_status(status: &dogfood::Status) {
+    for p in &status.projects {
+        let parents = if p.parents.is_empty() {
+            String::new()
+        } else {
+            format!(" <- {}", p.parents.join(", "))
+        };
+        println!("{}{parents}", p.name);
+        println!("  {}", p.root.display());
+        println!(
+            "  on {} vs {}: {} ahead, {} behind{}",
+            p.branch.as_deref().unwrap_or("(detached)"),
+            p.main_ref.as_deref().unwrap_or("(no main branch)"),
+            p.ahead,
+            p.behind,
+            if p.dirty { ", uncommitted changes" } else { "" }
+        );
+        match &p.push_remote {
+            Some(r) => println!("  publishes to {r}"),
+            None => println!("  publishes to: unknown (set branch.<name>.pushRemote)"),
+        }
+        if let Some((strategy, reason)) = &p.plan {
+            let verb = if *strategy == Strategy::Merge {
+                "merge"
+            } else {
+                "rebase"
+            };
+            println!("  update would {verb}: {reason}");
+        }
+    }
+    for s in &status.skipped {
+        tracing::debug!(child = %s.child, url = %s.url, reason = %s.reason, "not in the chain");
+    }
+    if let Some(j) = &status.journal {
+        match j.stopped_at() {
+            Some(p) => println!("update in progress, stopped at {p}"),
+            None => println!("update in progress"),
+        }
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "fmtmerge"
+description = "Settle three-way merge conflicts where one side only reformatted: compare each side with the base as tree-sitter tokens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["lang-rust"]
+# Each language is a grammar crate from crates.io, which ships its
+# generated parser: building one needs a C compiler, not a submodule.
+lang-rust = ["dep:tree-sitter-rust"]
+
+[dependencies]
+thiserror.workspace = true
+tree-sitter = "0.27"
+tree-sitter-rust = { version = "0.24", optional = true }
+
+[lints]
+workspace = true

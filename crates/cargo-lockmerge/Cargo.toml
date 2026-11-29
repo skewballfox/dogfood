@@ -1,0 +1,22 @@
+[package]
+name = "cargo-lockmerge"
+description = "Resolve Cargo.lock merge conflicts: a git merge driver, and `cargo lockmerge fix` for when git has stopped"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "cargo-lockmerge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+lockmerge.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

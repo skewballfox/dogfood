@@ -1,0 +1,260 @@
+//! A project: one git work tree holding one cargo workspace.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::cargo::Cargo;
+use crate::config::Config;
+use crate::error::{Error, Result};
+use crate::git::Repo;
+use crate::manifest::{GitEntry, Manifest};
+use crate::url::{RepoKey, split_git_source};
+
+/// A workspace member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Package {
+    /// Its name.
+    pub name: String,
+    /// The directory holding its `Cargo.toml`.
+    pub dir: PathBuf,
+}
+
+/// A package the project resolves from a git repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitDep {
+    /// The package.
+    pub package: String,
+    /// The repository URL as cargo records it.
+    pub url: String,
+    /// The locked commit.
+    pub sha: Option<String>,
+}
+
+/// Where a project's main branch lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MainBranch {
+    /// The remote it is fetched from, if any.
+    pub remote: Option<String>,
+    /// The branch's short name.
+    pub branch: String,
+}
+
+impl MainBranch {
+    /// The ref to integrate from: `refs/remotes/<remote>/<branch>`, or the
+    /// local branch when there is no remote.
+    #[must_use]
+    pub fn refname(&self) -> String {
+        match &self.remote {
+            Some(r) => format!("refs/remotes/{r}/{}", self.branch),
+            None => format!("refs/heads/{}", self.branch),
+        }
+    }
+}
+
+/// A project dogfood manages.
+#[derive(Debug)]
+pub struct Project {
+    /// A short name (the work tree's directory name).
+    pub name: String,
+    /// The work tree's root.
+    pub root: PathBuf,
+    /// Its repository.
+    pub repo: Repo,
+    /// Workspace members.
+    pub packages: Vec<Package>,
+    /// Packages resolved from git repositories.
+    pub git_deps: Vec<GitDep>,
+    /// Every manifest in the workspace (root first).
+    pub manifests: Vec<PathBuf>,
+    /// Names of packages resolved from a registry (crates.io).
+    pub registry_deps: BTreeSet<String>,
+}
+
+impl Project {
+    /// Load the project whose work tree contains `path`.
+    ///
+    /// # Errors
+    /// It is not a git work tree with a cargo workspace at its root.
+    pub fn load(path: &Path, cargo: &Cargo) -> Result<Self> {
+        let repo = Repo::open(path)?;
+        let root = repo.root().to_owned();
+        if !root.join("Cargo.toml").is_file() {
+            return Err(Error::Usage(format!(
+                "{} has no Cargo.toml at its root",
+                root.display()
+            )));
+        }
+        let metadata = cargo.metadata(&root)?;
+        let members: BTreeSet<_> = metadata.workspace_members.iter().collect();
+        let packages = metadata
+            .workspace_packages()
+            .iter()
+            .map(|p| Package {
+                name: p.name.to_string(),
+                dir: p
+                    .manifest_path
+                    .parent()
+                    .map_or_default(|d| d.as_std_path().to_owned()),
+            })
+            .collect::<Vec<_>>();
+        let git_deps = metadata
+            .packages
+            .iter()
+            .filter(|p| !members.contains(&p.id))
+            .filter_map(|p| {
+                let (url, sha) = split_git_source(&p.source.as_ref()?.repr)?;
+                Some(GitDep {
+                    package: p.name.to_string(),
+                    url: url.to_owned(),
+                    sha: sha.map(str::to_owned),
+                })
+            })
+            .collect();
+        let registry_deps = metadata
+            .packages
+            .iter()
+            .filter(|p| {
+                p.source
+                    .as_ref()
+                    .is_some_and(|s| s.repr.starts_with("registry+"))
+            })
+            .map(|p| p.name.to_string())
+            .collect();
+        let mut manifests = vec![root.join("Cargo.toml")];
+        for p in &packages {
+            let m = p.dir.join("Cargo.toml");
+            if !manifests.contains(&m) {
+                manifests.push(m);
+            }
+        }
+        let name = root.file_name().map_or_else(
+            || root.to_string_lossy().into_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        Ok(Self {
+            name,
+            root,
+            repo,
+            packages,
+            git_deps,
+            manifests,
+            registry_deps,
+        })
+    }
+
+    /// Every spelling under which this project's repository is known: the
+    /// URLs of all its remotes.
+    ///
+    /// # Errors
+    /// The git config cannot be read.
+    pub fn keys(&self) -> Result<BTreeSet<RepoKey>> {
+        Ok(self
+            .repo
+            .remotes()?
+            .iter()
+            .map(|(_, u)| RepoKey::new(u))
+            .collect())
+    }
+
+    /// The git `[patch]` entries in the root manifest.
+    ///
+    /// # Errors
+    /// The manifest cannot be read.
+    pub fn patch_entries(&self) -> Result<Vec<GitEntry>> {
+        Ok(Manifest::read(&self.manifests[0])?
+            .git_entries()
+            .into_iter()
+            .filter(|e| e.patched_source().is_some())
+            .collect())
+    }
+
+    /// The project's main branch.
+    ///
+    /// # Errors
+    /// The repository cannot be read, or no main branch can be found.
+    pub fn main_branch(&self, config: &Config) -> Result<MainBranch> {
+        main_branch(&self.repo, config)
+    }
+
+    /// The remote `branch` is published to.
+    ///
+    /// In order: the remote whose URL children pin (`pinned`), since that is
+    /// where the commit must exist for their pins to resolve; then
+    /// `branch.<branch>.pushRemote`, `branch.<branch>.remote`, and the
+    /// configured fork remote. The remote main lives on is never chosen
+    /// (`remote.pushDefault` often names it), unless it is the only remote.
+    ///
+    /// # Errors
+    /// The git config cannot be read, or no remote qualifies.
+    pub fn push_remote(
+        &self,
+        branch: &str,
+        config: &Config,
+        pinned: &BTreeSet<RepoKey>,
+    ) -> Result<String> {
+        let remotes = self.repo.remotes()?;
+        if let [(only, _)] = remotes.as_slice() {
+            return Ok(only.clone());
+        }
+        let main = self.main_branch(config).ok().and_then(|m| m.remote);
+        let usable =
+            |name: &str| Some(name) != main.as_deref() && remotes.iter().any(|(n, _)| n == name);
+        if let Some((name, _)) = remotes
+            .iter()
+            .find(|(n, u)| usable(n) && pinned.contains(&RepoKey::new(u)))
+        {
+            return Ok(name.clone());
+        }
+        let candidates = [
+            self.repo
+                .config_string(&format!("branch.{branch}.pushRemote"))?,
+            self.repo
+                .config_string(&format!("branch.{branch}.remote"))?,
+            Some(config.fork_remote.clone()),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|n| usable(n))
+            .ok_or_else(|| {
+                Error::Usage(format!(
+                    "can't tell where to push {}'s `{branch}` (every candidate is the main remote); \
+                     set `git config branch.{branch}.pushRemote <fork>`",
+                    self.name
+                ))
+            })
+    }
+}
+
+/// Find `repo`'s main branch: the first of `config.main_remotes` that exists,
+/// and that remote's HEAD (else `main`, else `master`).
+///
+/// # Errors
+/// The repository cannot be read, or no main branch can be found.
+pub fn main_branch(repo: &Repo, config: &Config) -> Result<MainBranch> {
+    let remotes = repo.remotes()?;
+    let remote = config
+        .main_remotes
+        .iter()
+        .find(|m| remotes.iter().any(|(n, _)| n == *m))
+        .cloned();
+    if let Some(r) = &remote
+        && let Some(branch) = repo.remote_head(r)?
+    {
+        return Ok(MainBranch { remote, branch });
+    }
+    for branch in ["main", "master"] {
+        let candidate = MainBranch {
+            remote: remote.clone(),
+            branch: branch.into(),
+        };
+        if repo.rev_parse(&candidate.refname())?.is_some() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Usage(format!(
+        "can't find the main branch of {} (set `{}/HEAD` with `git remote set-head`)",
+        repo.root().display(),
+        remote.as_deref().unwrap_or("<remote>")
+    )))
+}

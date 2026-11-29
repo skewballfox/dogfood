@@ -1,0 +1,19 @@
+[package]
+name = "lockmerge"
+description = "Merge conflicting Cargo.lock files: a package-level three-way merge, then a relock against the merged manifests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+semver.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
