@@ -57,6 +57,22 @@ pushed: every child keeps resolving against what its parents last pushed.
 been pushed, since the rest must then be repinned onto it; plain
 `--continue` finishes publishing.
 
+### Other workspaces
+
+A repository can hold more than one cargo workspace: any `Cargo.toml`
+below the root with a `[workspace]` table of its own is one (a validation
+or examples workspace beside a library's, typically left out of the root's
+with `exclude`). Cargo builds each on its own, with its own `Cargo.lock`
+and `[patch]` entries, even where it depends on the root's crates by path.
+
+`dgfd` finds every tracked one. One whose resolved dependencies reach a
+parent is checked against the local clones while integrating, has its
+manifests repinned while publishing, and is checked again unpatched there,
+which relocks it; its lock goes into the project's commit. One that reaches
+no parent is left alone. One `cargo metadata` can't resolve stops the
+update at its project, since it may reach a parent; fix it, or set `skip`
+for it.
+
 Pins move only on the URL a parent is **published to** (its fork).
 Upstream pins that a `[patch]` overrides, like burn's `tracel-ai/cubecl`
 revs, are left alone. Only the patch moves. `start` uses the same form: if
@@ -86,6 +102,12 @@ that), unless the repo has only one remote.
   [projects.bunsen]
   check-args = ["check", "--all-targets", "--workspace", "--exclude", "bunsen-tool"]
   env = { PKG_CONFIG_PATH = "/path/to/stand-in" }
+
+  # A project's other workspaces, by directory (see "Other workspaces").
+  [projects.bunsen.workspaces."validation"]
+  check-args = ["check", "--workspace"]  # replaces cargo.check-args for it
+  [projects.bunsen.workspaces."crates/dev/burn_bug_repro/exit_race"]
+  skip = true                            # never load, check, repin or relock it
   ```
 - `$XDG_STATE_HOME/dogfood/registry.toml`: links between projects
   (written by `start` and `link`).

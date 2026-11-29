@@ -330,12 +330,18 @@ fn describe(e: &Event) -> String {
         }
         Event::Checking {
             project,
-            patched: 0,
-        } => format!("[{project}] checking"),
-        Event::Checking { project, patched } => {
-            format!("[{project}] checking with {patched} package(s) patched to local clones")
+            workspace,
+            patched,
+        } => {
+            let at = at(project, workspace.as_deref());
+            match patched {
+                0 => format!("[{at}] checking"),
+                n => format!("[{at}] checking with {n} package(s) patched to local clones"),
+            }
         }
-        Event::Checked { project } => format!("[{project}] check passed"),
+        Event::Checked { project, workspace } => {
+            format!("[{}] check passed", at(project, workspace.as_deref()))
+        }
         Event::LockfileResolved { project, path } => {
             format!("[{project}] resolved the conflict in {}", path.display())
         }
@@ -374,6 +380,14 @@ fn describe(e: &Event) -> String {
         }
         Event::Signed { project, commits } => format!("[{project}] signed {commits} commit(s)"),
         Event::AlreadyPushed { project } => format!("[{project}] already pushed"),
+    }
+}
+
+/// A project, or one of its other workspaces: `bunsen`, `bunsen/validation`.
+fn at(project: &str, workspace: Option<&Path>) -> String {
+    match workspace {
+        Some(w) => format!("{project}/{}", w.display()),
+        None => project.to_owned(),
     }
 }
 

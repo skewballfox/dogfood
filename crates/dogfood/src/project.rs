@@ -1,9 +1,12 @@
-//! A project: one git work tree holding one cargo workspace.
+//! A project: one git work tree, holding a cargo workspace at its root and
+//! perhaps others below it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::cargo::Cargo;
+use cargo_metadata::Metadata;
+
+use crate::cargo::{At, Cargo};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::git::Repo;
@@ -51,6 +54,45 @@ impl MainBranch {
     }
 }
 
+/// Another cargo workspace in a project's work tree: a `Cargo.toml` below
+/// the root with a `[workspace]` table of its own, as a validation or
+/// examples workspace beside a library's. Cargo builds it on its own, with
+/// its own `Cargo.lock` and `[patch]` entries, even where it depends on the
+/// root workspace's crates by path.
+#[derive(Clone, Debug)]
+pub struct Workspace {
+    /// Its directory, relative to the work tree.
+    pub rel: PathBuf,
+    /// Packages it resolves from git repositories, its path dependencies'
+    /// included.
+    pub git_deps: Vec<GitDep>,
+    /// Every manifest of its members (its root first); only its root's
+    /// when it doesn't resolve.
+    pub manifests: Vec<PathBuf>,
+    /// Why `cargo metadata` couldn't resolve it, if it couldn't. Loading
+    /// the project goes on (so `status` still works); an update stops at it.
+    pub unresolved: Option<String>,
+}
+
+impl Workspace {
+    /// The git `[patch]` entries in its root manifest.
+    ///
+    /// # Errors
+    /// The manifest cannot be read.
+    pub fn patch_entries(&self) -> Result<Vec<GitEntry>> {
+        patch_entries(&self.manifests[0])
+    }
+
+    /// Where cargo runs for it, in the project at `root`.
+    #[must_use]
+    pub fn at<'a>(&'a self, root: &'a Path) -> At<'a> {
+        At {
+            project: root,
+            workspace: &self.rel,
+        }
+    }
+}
+
 /// A project dogfood manages.
 #[derive(Debug)]
 pub struct Project {
@@ -68,6 +110,122 @@ pub struct Project {
     pub manifests: Vec<PathBuf>,
     /// Names of packages resolved from a registry (crates.io).
     pub registry_deps: BTreeSet<String>,
+    /// The work tree's other cargo workspaces, but those configured to be
+    /// skipped.
+    pub workspaces: Vec<Workspace>,
+}
+
+/// What `cargo metadata` says of a workspace.
+struct Resolved {
+    packages: Vec<Package>,
+    git_deps: Vec<GitDep>,
+    manifests: Vec<PathBuf>,
+    registry_deps: BTreeSet<String>,
+}
+
+fn resolve(metadata: &Metadata, dir: &Path) -> Resolved {
+    let members: BTreeSet<_> = metadata.workspace_members.iter().collect();
+    let packages = metadata
+        .workspace_packages()
+        .iter()
+        .map(|p| Package {
+            name: p.name.to_string(),
+            dir: p
+                .manifest_path
+                .parent()
+                .map_or_default(|d| d.as_std_path().to_owned()),
+        })
+        .collect::<Vec<_>>();
+    let git_deps = metadata
+        .packages
+        .iter()
+        .filter(|p| !members.contains(&p.id))
+        .filter_map(|p| {
+            let (url, sha) = split_git_source(&p.source.as_ref()?.repr)?;
+            Some(GitDep {
+                package: p.name.to_string(),
+                url: url.to_owned(),
+                sha: sha.map(str::to_owned),
+            })
+        })
+        .collect();
+    let registry_deps = metadata
+        .packages
+        .iter()
+        .filter(|p| {
+            p.source
+                .as_ref()
+                .is_some_and(|s| s.repr.starts_with("registry+"))
+        })
+        .map(|p| p.name.to_string())
+        .collect();
+    let mut manifests = vec![dir.join("Cargo.toml")];
+    for p in &packages {
+        let m = p.dir.join("Cargo.toml");
+        if !manifests.contains(&m) {
+            manifests.push(m);
+        }
+    }
+    Resolved {
+        packages,
+        git_deps,
+        manifests,
+        registry_deps,
+    }
+}
+
+fn patch_entries(manifest: &Path) -> Result<Vec<GitEntry>> {
+    Ok(Manifest::read(manifest)?
+        .git_entries()
+        .into_iter()
+        .filter(|e| e.patched_source().is_some())
+        .collect())
+}
+
+/// The other cargo workspaces in the work tree at `root`: every tracked
+/// `Cargo.toml` below it with a `[workspace]` table, but those configured to
+/// be skipped, in path order.
+fn other_workspaces(repo: &Repo, root: &Path, cargo: &Cargo) -> Result<Vec<Workspace>> {
+    let mut found = Vec::new();
+    for file in repo.tracked_files()? {
+        if file.file_name().is_none_or(|n| n != "Cargo.toml") {
+            continue;
+        }
+        let Some(rel) = file.parent().filter(|d| !d.as_os_str().is_empty()) else {
+            continue;
+        };
+        let manifest = root.join(&file);
+        let text = std::fs::read_to_string(&manifest).map_err(|e| Error::io(&manifest, e))?;
+        // A manifest that doesn't parse is cargo's to report, if it's built.
+        let is_root =
+            toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("workspace"));
+        if !is_root || cargo.workspace_config(root, rel).is_some_and(|w| w.skip) {
+            continue;
+        }
+        let at = At {
+            project: root,
+            workspace: rel,
+        };
+        found.push(match cargo.metadata(at) {
+            Ok(metadata) => {
+                let resolved = resolve(&metadata, &at.dir());
+                Workspace {
+                    rel: rel.to_owned(),
+                    git_deps: resolved.git_deps,
+                    manifests: resolved.manifests,
+                    unresolved: None,
+                }
+            }
+            Err(e) => Workspace {
+                rel: rel.to_owned(),
+                git_deps: Vec::new(),
+                manifests: vec![manifest],
+                unresolved: Some(e.to_string()),
+            },
+        });
+    }
+    found.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(found)
 }
 
 impl Project {
@@ -84,49 +242,13 @@ impl Project {
                 root.display()
             )));
         }
-        let metadata = cargo.metadata(&root)?;
-        let members: BTreeSet<_> = metadata.workspace_members.iter().collect();
-        let packages = metadata
-            .workspace_packages()
-            .iter()
-            .map(|p| Package {
-                name: p.name.to_string(),
-                dir: p
-                    .manifest_path
-                    .parent()
-                    .map_or_default(|d| d.as_std_path().to_owned()),
-            })
-            .collect::<Vec<_>>();
-        let git_deps = metadata
-            .packages
-            .iter()
-            .filter(|p| !members.contains(&p.id))
-            .filter_map(|p| {
-                let (url, sha) = split_git_source(&p.source.as_ref()?.repr)?;
-                Some(GitDep {
-                    package: p.name.to_string(),
-                    url: url.to_owned(),
-                    sha: sha.map(str::to_owned),
-                })
-            })
-            .collect();
-        let registry_deps = metadata
-            .packages
-            .iter()
-            .filter(|p| {
-                p.source
-                    .as_ref()
-                    .is_some_and(|s| s.repr.starts_with("registry+"))
-            })
-            .map(|p| p.name.to_string())
-            .collect();
-        let mut manifests = vec![root.join("Cargo.toml")];
-        for p in &packages {
-            let m = p.dir.join("Cargo.toml");
-            if !manifests.contains(&m) {
-                manifests.push(m);
-            }
-        }
+        let Resolved {
+            packages,
+            git_deps,
+            manifests,
+            registry_deps,
+        } = resolve(&cargo.metadata(At::root(&root))?, &root);
+        let workspaces = other_workspaces(&repo, &root, cargo)?;
         let name = root.file_name().map_or_else(
             || root.to_string_lossy().into_owned(),
             |n| n.to_string_lossy().into_owned(),
@@ -139,6 +261,7 @@ impl Project {
             git_deps,
             manifests,
             registry_deps,
+            workspaces,
         })
     }
 
@@ -161,11 +284,7 @@ impl Project {
     /// # Errors
     /// The manifest cannot be read.
     pub fn patch_entries(&self) -> Result<Vec<GitEntry>> {
-        Ok(Manifest::read(&self.manifests[0])?
-            .git_entries()
-            .into_iter()
-            .filter(|e| e.patched_source().is_some())
-            .collect())
+        patch_entries(&self.manifests[0])
     }
 
     /// The project's main branch.

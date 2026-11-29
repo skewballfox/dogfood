@@ -35,10 +35,18 @@ pub enum Event {
         path: PathBuf,
         took: fmtmerge::Side,
     },
-    /// Checking the project builds; `patched` packages come from local clones.
-    Checking { project: String, patched: usize },
+    /// Checking the project builds (its root workspace, or `workspace`, one
+    /// of its others); `patched` packages come from local clones.
+    Checking {
+        project: String,
+        workspace: Option<PathBuf>,
+        patched: usize,
+    },
     /// The check passed.
-    Checked { project: String },
+    Checked {
+        project: String,
+        workspace: Option<PathBuf>,
+    },
     /// Pins to these parents were moved to their new commits.
     Repinned {
         project: String,

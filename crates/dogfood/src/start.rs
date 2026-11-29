@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cargo::{CheckReport, PathPatch};
+use crate::cargo::{At, CheckReport, PathPatch};
 use crate::error::{Error, Result};
 use crate::git::Repo;
 use crate::graph::Chain;
@@ -215,8 +215,11 @@ impl Dogfood {
             skipped: vec![],
         };
         local.extend(path_patches(&chain, 1)?);
-        self.cargo
-            .check(&root, &local.into_iter().collect::<Vec<_>>(), false)
+        self.cargo.check(
+            At::root(&root),
+            &local.into_iter().collect::<Vec<_>>(),
+            false,
+        )
     }
 
     /// Record that `child` builds against the clone `parent` (a path or a

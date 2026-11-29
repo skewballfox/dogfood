@@ -1198,3 +1198,169 @@ fn a_reformatting_conflict_stops_the_update_when_resolving_is_off() {
         }
     );
 }
+
+impl Fixture {
+    /// Rebuild the session with an edited config (the cargo runner takes
+    /// its settings when the session is made).
+    fn reconfigure(&mut self, edit: impl FnOnce(&mut Config)) {
+        let mut config = self.dogfood.config.clone();
+        edit(&mut config);
+        self.dogfood = Dogfood::new(config, self.dogfood.paths.clone()).unwrap();
+    }
+}
+
+/// Give `c` two more cargo workspaces: `extra`, which builds on `c` by path
+/// (as a validation workspace builds on its library's), and `tools`, which
+/// depends on nothing in the chain. Each has a lock of its own.
+fn add_other_workspaces(f: &Fixture) {
+    let c = f.repo("c");
+    write(
+        &c.join("extra/Cargo.toml"),
+        "[workspace]\n\n[package]\nname = \"c-extra\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nc = { path = \"..\" }\n",
+    );
+    write(
+        &c.join("extra/src/lib.rs"),
+        "pub fn value() -> u32 { c::value() + 1 }\n",
+    );
+    write(
+        &c.join("tools/Cargo.toml"),
+        "[workspace]\n\n[package]\nname = \"c-tools\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(&c.join("tools/src/lib.rs"), "");
+    f.generate_lockfile(&c.join("extra"));
+    f.generate_lockfile(&c.join("tools"));
+    commit_all(&c, "other workspaces");
+    git(&c, &["push", "-q", "origin", "dgfd/feat-a"]);
+}
+
+fn checked_workspaces(events: &[dogfood::Event]) -> Vec<PathBuf> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            dogfood::Event::Checking {
+                workspace: Some(w), ..
+            } => Some(w.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn other_workspaces_are_checked_and_relocked() {
+    let f = Fixture::chain();
+    add_other_workspaces(&f);
+    f.land_upstream("a", &[("README", "upstream docs\n")]);
+
+    let mut events = Vec::new();
+    let outcome = f
+        .dogfood
+        .update(&f.repo("c"), UpdateOptions::default(), &mut |e| {
+            events.push(e);
+        })
+        .unwrap();
+    let Outcome::Finished { published } = outcome else {
+        panic!("update stopped: {outcome:?}")
+    };
+    let published: BTreeMap<_, _> = published.into_iter().collect();
+    // Against the local clones, then unpatched; `tools` reaches nothing in
+    // the chain.
+    assert_eq!(
+        checked_workspaces(&events),
+        [PathBuf::from("extra"), PathBuf::from("extra")],
+        "{events:?}"
+    );
+
+    let c = f.repo("c");
+    let lock = std::fs::read_to_string(c.join("extra/Cargo.lock")).unwrap();
+    assert!(lock.contains(&published["a"]), "{lock}");
+    assert!(lock.contains(&published["b"]), "{lock}");
+    let files = git(&c, &["show", "--name-only", "--format=", "HEAD"]);
+    assert!(files.contains("extra/Cargo.lock"), "{files}");
+    assert!(!files.contains("tools/"), "{files}");
+    assert_eq!(git(&c, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn skipped_workspaces_are_left_alone() {
+    let mut f = Fixture::chain();
+    add_other_workspaces(&f);
+    f.reconfigure(|config| {
+        config
+            .projects
+            .entry("c".into())
+            .or_default()
+            .workspaces
+            .insert(
+                PathBuf::from("extra"),
+                dogfood::config::WorkspaceConfig {
+                    skip: true,
+                    ..Default::default()
+                },
+            );
+    });
+    f.land_upstream("a", &[("README", "upstream docs\n")]);
+    let before = std::fs::read_to_string(f.repo("c").join("extra/Cargo.lock")).unwrap();
+
+    let mut events = Vec::new();
+    let outcome = f
+        .dogfood
+        .update(&f.repo("c"), UpdateOptions::default(), &mut |e| {
+            events.push(e);
+        })
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Finished { .. }), "{outcome:?}");
+    assert!(checked_workspaces(&events).is_empty(), "{events:?}");
+    assert_eq!(
+        std::fs::read_to_string(f.repo("c").join("extra/Cargo.lock")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn a_workspace_that_doesnt_resolve_stops_the_update_until_skipped() {
+    let mut f = Fixture::chain();
+    let c = f.repo("c");
+    write(
+        &c.join("broken/Cargo.toml"),
+        "[workspace]\n\n[package]\nname = \"c-broken\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nnowhere = { path = \"nowhere\" }\n",
+    );
+    write(&c.join("broken/src/lib.rs"), "");
+    commit_all(&c, "a broken workspace");
+    git(&c, &["push", "-q", "origin", "dgfd/feat-a"]);
+    f.land_upstream("a", &[("README", "upstream docs\n")]);
+
+    // Loading the project still works.
+    assert!(f.dogfood.status(&c, dogfood::Strategy::Auto).is_ok());
+
+    let Outcome::Stopped { project, reason } = f.update() else {
+        panic!("update finished")
+    };
+    assert_eq!(project, "c");
+    let StopReason::CheckFailed { diagnostics } = reason else {
+        panic!("{reason:?}")
+    };
+    assert!(
+        diagnostics.contains("the workspace broken doesn't resolve")
+            && diagnostics.contains("[projects.c.workspaces.\"broken\"]"),
+        "{diagnostics}"
+    );
+
+    f.reconfigure(|config| {
+        config
+            .projects
+            .entry("c".into())
+            .or_default()
+            .workspaces
+            .insert(
+                PathBuf::from("broken"),
+                dogfood::config::WorkspaceConfig {
+                    skip: true,
+                    ..Default::default()
+                },
+            );
+    });
+    let outcome = f.dogfood.resume(&c, &mut Quiet).unwrap();
+    assert!(matches!(outcome, Outcome::Finished { .. }), "{outcome:?}");
+}

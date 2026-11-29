@@ -65,6 +65,21 @@ pub struct ProjectConfig {
     pub check_args: Option<Vec<String>>,
     /// Added to `cargo.env` for this project.
     pub env: BTreeMap<String, String>,
+    /// Settings for the project's other cargo workspaces (each a
+    /// `Cargo.toml` with a `[workspace]` table of its own, below the root),
+    /// keyed by directory relative to the work tree: `"validation"`.
+    pub workspaces: BTreeMap<PathBuf, WorkspaceConfig>,
+}
+
+/// Settings for one of a project's other cargo workspaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct WorkspaceConfig {
+    /// Leave it alone: never load, check, repin or relock it.
+    pub skip: bool,
+    /// Replaces `cargo.check-args` for it. The project's own `check-args`
+    /// are its root workspace's, and don't apply.
+    pub check_args: Option<Vec<String>>,
 }
 
 impl Default for Config {

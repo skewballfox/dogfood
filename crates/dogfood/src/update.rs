@@ -21,14 +21,14 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cargo::{Cargo, PathPatch};
+use crate::cargo::{At, Cargo, PathPatch};
 use crate::config::Strategy;
 use crate::error::{Error, Result};
 use crate::git::{Integration, Repo};
 use crate::graph::{Chain, Skipped};
 use crate::journal::{Entry, Journal, Phase, Stop, StopReason, UpdateOptions};
-use crate::manifest::{Manifest, Repin};
-use crate::project::{MainBranch, Project};
+use crate::manifest::{GitEntry, Manifest, Repin};
+use crate::project::{GitDep, MainBranch, Project, Workspace};
 use crate::session::{Dogfood, Event, Observer};
 use crate::url::RepoKey;
 
@@ -409,21 +409,69 @@ impl Dogfood {
         chain.projects[i] = Project::load(&chain.projects[i].root, &self.cargo)?;
         let patches = path_patches(chain, i)?;
         let project = &chain.projects[i];
+        if let Some(stop) = self.check(project, None, &patches, false, observer)? {
+            return Ok(Some(stop));
+        }
+        // The project's other workspaces that reach an ancestor: cargo
+        // builds each on its own, so each needs the patches of its own.
+        for w in &project.workspaces {
+            if let Some(why) = &w.unresolved {
+                // It may reach an ancestor or not; cargo can't say.
+                return Ok(Some(StopReason::CheckFailed {
+                    diagnostics: format!(
+                        "the workspace {rel} doesn't resolve; fix it, or leave it out with\n\n    \
+                         [projects.{name}.workspaces.\"{rel}\"]\n    skip = true\n\n{why}",
+                        rel = w.rel.display(),
+                        name = project.name,
+                    ),
+                }));
+            }
+            let patches = workspace_patches(chain, i, w)?;
+            if patches.is_empty() {
+                continue;
+            }
+            if let Some(stop) = self.check(project, Some(w), &patches, false, observer)? {
+                return Ok(Some(stop));
+            }
+        }
+        journal.projects[i].checked = true;
+        journal.save(path)?;
+        Ok(None)
+    }
+
+    /// Check `project`'s root workspace, or `workspace`, with `patches`;
+    /// the stop, if it doesn't build.
+    fn check(
+        &self,
+        project: &Project,
+        workspace: Option<&Workspace>,
+        patches: &[PathPatch],
+        keep_lock: bool,
+        observer: &mut dyn Observer,
+    ) -> Result<Option<StopReason>> {
+        let rel = workspace.map(|w| w.rel.clone());
         observer.on(Event::Checking {
             project: project.name.clone(),
+            workspace: rel.clone(),
             patched: patches.len(),
         });
-        let report = self.cargo.check(&project.root, &patches, false)?;
+        let at = workspace.map_or_else(|| At::root(&project.root), |w| w.at(&project.root));
+        let report = self.cargo.check(at, patches, keep_lock)?;
         if !report.success {
-            return Ok(Some(StopReason::CheckFailed {
-                diagnostics: report.diagnostics(),
-            }));
+            let diagnostics = match &rel {
+                Some(rel) => format!(
+                    "in the workspace {}:\n{}",
+                    rel.display(),
+                    report.diagnostics()
+                ),
+                None => report.diagnostics(),
+            };
+            return Ok(Some(StopReason::CheckFailed { diagnostics }));
         }
         observer.on(Event::Checked {
             project: project.name.clone(),
+            workspace: rel,
         });
-        journal.projects[i].checked = true;
-        journal.save(path)?;
         Ok(None)
     }
 
@@ -455,19 +503,19 @@ impl Dogfood {
             });
         }
         if repo.is_dirty()? {
-            observer.on(Event::Checking {
-                project: project.name.clone(),
-                patched: 0,
-            });
-            let report = self.cargo.check(&project.root, &[], true)?;
-            if !report.success {
-                return Ok(Some(StopReason::CheckFailed {
-                    diagnostics: report.diagnostics(),
-                }));
+            // Unpatched, keeping the lock: each check relocks its workspace
+            // onto the new pins, and the commit takes the locks with it.
+            if let Some(stop) = self.check(project, None, &[], true, observer)? {
+                return Ok(Some(stop));
             }
-            observer.on(Event::Checked {
-                project: project.name.clone(),
-            });
+            for w in &project.workspaces {
+                if w.unresolved.is_some() || workspace_patches(chain, i, w)?.is_empty() {
+                    continue;
+                }
+                if let Some(stop) = self.check(project, Some(w), &[], true, observer)? {
+                    return Ok(Some(stop));
+                }
+            }
             let message = if repinned.is_empty() {
                 "chore: adapt to updated dependencies".to_owned()
             } else {
@@ -888,7 +936,11 @@ fn repin_to_published(chain: &Chain, journal: &Journal, i: usize) -> Result<Vec<
             rev: &rev,
         };
         let mut changed = false;
-        for manifest in &project.manifests {
+        let manifests = project
+            .manifests
+            .iter()
+            .chain(project.workspaces.iter().flat_map(|w| &w.manifests));
+        for manifest in manifests {
             let mut m = Manifest::read(manifest)?;
             if m.repin(&pin) > 0 {
                 m.write(manifest)?;
@@ -1053,15 +1105,32 @@ fn fast_forward_local_main(repo: &Repo, main: &MainBranch) -> Result<()> {
 /// A git config or manifest cannot be read.
 pub fn path_patches(chain: &Chain, i: usize) -> Result<Vec<PathPatch>> {
     let project = &chain.projects[i];
+    patches_for(chain, i, &project.git_deps, &project.patch_entries()?)
+}
+
+/// [`path_patches`] for `workspace`, one of project `i`'s other workspaces;
+/// none when it reaches no ancestor.
+///
+/// # Errors
+/// A git config or manifest cannot be read.
+pub fn workspace_patches(chain: &Chain, i: usize, workspace: &Workspace) -> Result<Vec<PathPatch>> {
+    patches_for(chain, i, &workspace.git_deps, &workspace.patch_entries()?)
+}
+
+fn patches_for(
+    chain: &Chain,
+    i: usize,
+    git_deps: &[GitDep],
+    patch_entries: &[GitEntry],
+) -> Result<Vec<PathPatch>> {
     // One spelling per repository: cargo treats spellings alike.
     let mut sources: Vec<(RepoKey, String)> = Vec::new();
-    for dep in &project.git_deps {
+    for dep in git_deps {
         let key = RepoKey::new(&dep.url);
         if !sources.iter().any(|(k, _)| *k == key) {
             sources.push((key, dep.url.clone()));
         }
     }
-    let patch_entries = project.patch_entries()?;
     let mut out = std::collections::BTreeSet::new();
     for a in chain.ancestors(i) {
         let ancestor = &chain.projects[a];
@@ -1082,7 +1151,7 @@ pub fn path_patches(chain: &Chain, i: usize) -> Result<Vec<PathPatch>> {
         }
         // `[patch."<upstream>"] x = { git = <ancestor's fork> }`: the patch
         // in config overrides the one in the manifest.
-        for entry in &patch_entries {
+        for entry in patch_entries {
             let Some(source) = entry.patched_source() else {
                 continue;
             };

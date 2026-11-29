@@ -12,7 +12,7 @@ use cargo_metadata::{Message, Metadata, MetadataCommand, diagnostic::DiagnosticL
 
 use std::collections::BTreeMap;
 
-use crate::config::{CargoConfig, ProjectConfig};
+use crate::config::{CargoConfig, ProjectConfig, WorkspaceConfig};
 use crate::error::{Error, Result};
 
 /// Replace `package` from the git `source` with the crate at `path`, for one
@@ -40,6 +40,38 @@ impl PathPatch {
 
 fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A cargo workspace of a project: where cargo runs, and whose settings
+/// apply.
+#[derive(Clone, Copy, Debug)]
+pub struct At<'a> {
+    /// The project's work tree.
+    pub project: &'a Path,
+    /// The workspace's directory, relative to the work tree; empty for the
+    /// root workspace.
+    pub workspace: &'a Path,
+}
+
+impl<'a> At<'a> {
+    /// The root workspace of the project at `project`.
+    #[must_use]
+    pub fn root(project: &'a Path) -> Self {
+        Self {
+            project,
+            workspace: Path::new(""),
+        }
+    }
+
+    /// The workspace's directory.
+    #[must_use]
+    pub fn dir(&self) -> PathBuf {
+        self.project.join(self.workspace)
+    }
+
+    fn is_root(&self) -> bool {
+        self.workspace.as_os_str().is_empty()
+    }
 }
 
 /// The outcome of a check.
@@ -87,6 +119,13 @@ impl Cargo {
         self.projects.get(name)
     }
 
+    /// The settings for the workspace at `workspace` (relative to its work
+    /// tree) of the project at `root`, if any are configured.
+    #[must_use]
+    pub fn workspace_config(&self, root: &Path, workspace: &Path) -> Option<&WorkspaceConfig> {
+        self.project(root)?.workspaces.get(workspace)
+    }
+
     fn env(&self, root: &Path) -> BTreeMap<&String, &String> {
         let mut env: BTreeMap<_, _> = self.config.env.iter().collect();
         if let Some(p) = self.project(root) {
@@ -107,30 +146,33 @@ impl Cargo {
         }
     }
 
-    /// `cargo metadata` for the workspace at `root`, with dependencies
-    /// resolved (so git dependencies show their sources). `Cargo.lock` is
-    /// left as it was.
+    /// `cargo metadata` for the workspace `at`, with dependencies resolved
+    /// (so git dependencies show their sources). `Cargo.lock` is left as it
+    /// was.
     ///
     /// # Errors
     /// Cargo fails, for instance because a git dependency cannot be fetched.
-    pub fn metadata(&self, root: &Path) -> Result<Metadata> {
+    pub fn metadata(&self, at: At<'_>) -> Result<Metadata> {
+        let dir = at.dir();
         let mut cmd = MetadataCommand::new();
         cmd.cargo_path(&self.config.program)
-            .current_dir(root)
-            .manifest_path(root.join("Cargo.toml"));
-        for (k, v) in self.env(root) {
+            .current_dir(&dir)
+            .manifest_path(dir.join("Cargo.toml"));
+        for (k, v) in self.env(at.project) {
             cmd.env(k, v);
         }
-        let guard = LockGuard::new(root)?;
+        let guard = LockGuard::new(&dir)?;
         let metadata = cmd.exec().map_err(|source| Error::Metadata {
-            path: root.to_owned(),
+            path: dir.clone(),
             source,
         });
         guard.restore()?;
         metadata
     }
 
-    /// Check the workspace at `root` builds, with `patches` applied.
+    /// Check the workspace `at` builds, with `patches` applied: with its own
+    /// `check-args`, else (the root workspace) the project's, else
+    /// `cargo.check-args`.
     ///
     /// When `keep_lock` is false, `Cargo.lock` is restored afterwards, so a
     /// patched check leaves no trace in the tree. A lock file that did not
@@ -138,23 +180,24 @@ impl Cargo {
     ///
     /// # Errors
     /// Cargo cannot be started, or the lock file cannot be restored.
-    pub fn check(
-        &self,
-        root: &Path,
-        patches: &[PathPatch],
-        keep_lock: bool,
-    ) -> Result<CheckReport> {
-        let guard = LockGuard::new(root)?;
+    pub fn check(&self, at: At<'_>, patches: &[PathPatch], keep_lock: bool) -> Result<CheckReport> {
+        let dir = at.dir();
+        let guard = LockGuard::new(&dir)?;
         let guard = (!keep_lock || guard.original.is_none()).then_some(guard);
         let mut cmd = Command::new(&self.config.program);
         let args = self
-            .project(root)
-            .and_then(|p| p.check_args.as_ref())
+            .workspace_config(at.project, at.workspace)
+            .and_then(|w| w.check_args.as_ref())
+            .or_else(|| {
+                at.is_root()
+                    .then(|| self.project(at.project)?.check_args.as_ref())
+                    .flatten()
+            })
             .unwrap_or(&self.config.check_args);
-        cmd.current_dir(root)
+        cmd.current_dir(&dir)
             .args(args)
             .arg("--message-format=json-diagnostic-rendered-ansi")
-            .envs(self.env(root))
+            .envs(self.env(at.project))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for p in patches {

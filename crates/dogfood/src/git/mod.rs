@@ -19,6 +19,7 @@
 //! | re-create a commit signed | –   | –             | yes     |
 //! | push                      | –   | –             | yes     |
 //! | abort, hard reset         | –   | merge / reset | yes     |
+//! | list tracked files        | –   | –             | yes     |
 //!
 //! git2 declines a rebase that conflicts (after aborting it), so that
 //! conflicts are always left in git's own rebase state, which
@@ -136,6 +137,9 @@ trait Backend {
     }
     fn conflicted(&self) -> Result<Vec<PathBuf>> {
         Err(unsupported("list conflicts"))
+    }
+    fn tracked_files(&self) -> Result<Vec<PathBuf>> {
+        Err(unsupported("list tracked files"))
     }
     fn fetch(&self, _remote: &str) -> Result<()> {
         Err(unsupported("fetch"))
@@ -374,6 +378,14 @@ impl Repo {
     /// The index cannot be read.
     pub fn conflicted(&self) -> Result<Vec<PathBuf>> {
         route!(self, "list conflicts", false, |b| b.conflicted())
+    }
+
+    /// Every file the index tracks, relative to the work tree.
+    ///
+    /// # Errors
+    /// The index cannot be read.
+    pub fn tracked_files(&self) -> Result<Vec<PathBuf>> {
+        route!(self, "list tracked files", false, |b| b.tracked_files())
     }
 
     /// Fetch `remote`.

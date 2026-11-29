@@ -126,6 +126,15 @@ impl Backend for Cli {
             .collect())
     }
 
+    fn tracked_files(&self) -> Result<Vec<PathBuf>> {
+        let out = self.run(&["ls-files", "-z"])?;
+        Ok(out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect())
+    }
+
     fn fetch(&self, remote: &str) -> Result<()> {
         self.run(&["fetch", "--quiet", remote]).map(drop)
     }
