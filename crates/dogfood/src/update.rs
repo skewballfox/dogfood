@@ -457,6 +457,14 @@ impl Dogfood {
         });
         let at = workspace.map_or_else(|| At::root(&project.root), |w| w.at(&project.root));
         let report = self.cargo.check(at, patches, keep_lock)?;
+        if !report.updated.is_empty() {
+            observer.on(Event::LockUpdated {
+                project: project.name.clone(),
+                workspace: rel.clone(),
+                packages: report.updated.clone(),
+                kept: keep_lock && patches.is_empty(),
+            });
+        }
         if !report.success {
             let diagnostics = match &rel {
                 Some(rel) => format!(

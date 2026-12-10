@@ -339,6 +339,17 @@ fn describe(e: &Event) -> String {
                 n => format!("[{at}] checking with {n} package(s) patched to local clones"),
             }
         }
+        Event::LockUpdated {
+            project,
+            workspace,
+            packages,
+            kept,
+        } => format!(
+            "[{}] updated {} in Cargo.lock{}: a newer requirement conflicted with the locked version",
+            at(project, workspace.as_deref()),
+            packages.join(", "),
+            if *kept { "" } else { " for the check" }
+        ),
         Event::Checked { project, workspace } => {
             format!("[{}] check passed", at(project, workspace.as_deref()))
         }
@@ -484,6 +495,33 @@ fn print_status(status: &dogfood::Status) {
         match j.stopped_at() {
             Some(p) => println!("update in progress, stopped at {p}"),
             None => println!("update in progress"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continue_accepts_no_push() {
+        let cli = Cli::try_parse_from(["dgfd", "update", "--continue", "--no-push"]).unwrap();
+        let Command::Update {
+            resume, no_push, ..
+        } = cli.command
+        else {
+            panic!("not an update")
+        };
+        assert!(resume && no_push);
+    }
+
+    #[test]
+    fn continue_still_rejects_what_only_starts_an_update() {
+        for flag in ["--rebase", "--merge", "--pin-only", "--dry-run"] {
+            assert!(
+                Cli::try_parse_from(["dgfd", "update", "--continue", flag]).is_err(),
+                "{flag}"
+            );
         }
     }
 }

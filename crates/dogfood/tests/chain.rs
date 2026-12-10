@@ -1364,3 +1364,177 @@ fn a_workspace_that_doesnt_resolve_stops_the_update_until_skipped() {
     let outcome = f.dogfood.resume(&c, &mut Quiet).unwrap();
     assert!(matches!(outcome, Outcome::Finished { .. }), "{outcome:?}");
 }
+
+/// Replace `from` with `to` in the file at `path`, which must contain it.
+fn edit(path: &Path, from: &str, to: &str) {
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(
+        text.contains(from),
+        "{} lacks {from:?}:\n{text}",
+        path.display()
+    );
+    write(path, &text.replacen(from, to, 1));
+}
+
+/// On `a`'s feature branch, bump `a` to 0.2.0 and add `bumped()`, which
+/// only the new version has.
+fn bump_a(f: &Fixture) {
+    let a = f.repo("a");
+    edit(
+        &a.join("Cargo.toml"),
+        "version = \"0.1.0\"",
+        "version = \"0.2.0\"",
+    );
+    write(
+        &a.join("src/extra.rs"),
+        "pub fn extra() -> u32 { 40 }\npub fn bumped() -> u32 { 2 }\n",
+    );
+    edit(
+        &a.join("src/lib.rs"),
+        "pub use extra::extra;",
+        "pub use extra::{bumped, extra};",
+    );
+    commit_all(&a, "release 0.2.0");
+}
+
+#[test]
+fn a_parent_version_bump_is_checked_against_the_local_parent() {
+    let f = Fixture::chain();
+    bump_a(&f);
+    // B (and through it C) uses what only the new A has. Their locks still
+    // pin A 0.1.0 from git, so the path patch to A 0.2.0 goes unused unless
+    // the lock is relocked first, and the check builds the old A.
+    let b = f.repo("b");
+    write(
+        &b.join("src/lib.rs"),
+        "pub fn value() -> u32 { a::value() + a::extra() + a::bumped() }\n",
+    );
+    commit_all(&b, "use bumped");
+
+    let outcome = f.update();
+    let Outcome::Finished { published } = outcome else {
+        panic!("{outcome:?}")
+    };
+    let a_rev = &published[0].1;
+    for name in ["b", "c"] {
+        let lock = std::fs::read_to_string(f.repo(name).join("Cargo.lock")).unwrap();
+        assert!(
+            lock.contains("name = \"a\"\nversion = \"0.2.0\"") && lock.contains(a_rev.as_str()),
+            "{name}: {lock}"
+        );
+        assert_eq!(git(&f.repo(name), &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn a_patch_that_cant_apply_stops_the_update_naming_both_versions() {
+    let f = Fixture::chain();
+    // B can only take A 0.1.x; A's branch moves to 0.2.0.
+    let b = f.repo("b");
+    edit(
+        &b.join("Cargo.toml"),
+        "a = { git",
+        "a = { version = \"0.1\", git",
+    );
+    commit_all(&b, "require a 0.1");
+    bump_a(&f);
+    let pushed = f.remote_branch("a", "feat-a");
+
+    let Outcome::Stopped { project, reason } = f.update() else {
+        panic!("update finished")
+    };
+    assert_eq!(project, "b");
+    let StopReason::Failed { message } = reason else {
+        panic!("expected a failure, not a build failure: {reason:?}")
+    };
+    assert!(
+        message.contains("`a`") && message.contains("0.1.0") && message.contains("0.2.0"),
+        "{message}"
+    );
+    // Stopped while checking: nothing was published.
+    assert_eq!(f.remote_branch("a", "feat-a"), pushed);
+    assert_eq!(git(&b, &["status", "--porcelain"]), "");
+}
+
+impl Fixture {
+    /// Resolve crates.io from a local directory instead (offline), holding
+    /// what [`vendor`](Self::vendor) puts there.
+    fn use_vendored(&self) {
+        let root = self.work.parent().unwrap();
+        write(
+            &root.join("cargo-home/config.toml"),
+            &format!(
+                "[source.crates-io]\nreplace-with = \"stand-in\"\n\n\
+                 [source.stand-in]\ndirectory = \"{}\"\n",
+                root.join("vendor").display()
+            ),
+        );
+    }
+
+    /// Publish `name` `version` to the stand-in for crates.io.
+    fn vendor(&self, name: &str, version: &str) {
+        let dir = self
+            .work
+            .parent()
+            .unwrap()
+            .join(format!("vendor/{name}-{version}"));
+        write(
+            &dir.join("Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2024\"\n"),
+        );
+        write(&dir.join("src/lib.rs"), "");
+        write(
+            &dir.join(".cargo-checksum.json"),
+            "{\"files\":{},\"package\":null}",
+        );
+    }
+}
+
+#[test]
+fn a_shared_dependency_the_lock_holds_too_old_is_updated() {
+    let f = Fixture::chain();
+    f.use_vendored();
+    f.vendor("shared", "1.0.0");
+    // C locks `shared` 1.0.0 for itself.
+    let c = f.repo("c");
+    edit(
+        &c.join("Cargo.toml"),
+        "[dependencies]\n",
+        "[dependencies]\nshared = \"1\"\n",
+    );
+    f.generate_lockfile(&c);
+    commit_all(&c, "use shared");
+    // A's branch now needs a newer `shared` than C's lock holds.
+    f.vendor("shared", "1.1.0");
+    let a = f.repo("a");
+    edit(
+        &a.join("Cargo.toml"),
+        "[dependencies]\n",
+        "[dependencies]\nshared = \"1.1\"\n",
+    );
+    commit_all(&a, "need shared 1.1");
+
+    let mut events = Vec::new();
+    let outcome = f
+        .dogfood
+        .update(&c, UpdateOptions::default(), &mut |e| events.push(e))
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Finished { .. }), "{outcome:?}");
+    let lock = std::fs::read_to_string(c.join("Cargo.lock")).unwrap();
+    assert!(
+        lock.contains("name = \"shared\"\nversion = \"1.1.0\""),
+        "{lock}"
+    );
+    assert!(!lock.contains("version = \"1.0.0\""), "{lock}");
+    let files = git(&c, &["show", "--name-only", "--format=", "HEAD"]);
+    assert!(files.contains("Cargo.lock"), "{files}");
+    // The update to the committed lock was reported.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            dogfood::Event::LockUpdated { project, workspace: None, packages, kept: true }
+                if project == "c" && packages == &["shared@1.0.0".to_owned()]
+        )),
+        "{events:?}"
+    );
+}

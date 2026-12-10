@@ -1,6 +1,6 @@
 //! Errors raised by the library.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Everything that can go wrong while driving a chain of projects.
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +59,34 @@ pub enum Error {
     /// The request does not make sense in the current state.
     #[error("{0}")]
     Usage(String),
+    /// A check's path patches went unused: cargo still resolves the
+    /// packages from git, so it would check against those instead.
+    #[error("{}", unused_patches(.dir, .patches))]
+    UnusedPatch {
+        /// The workspace.
+        dir: PathBuf,
+        /// The patches, with the versions involved.
+        patches: Vec<crate::cargo::UnusedPatch>,
+    },
+}
+
+fn unused_patches(dir: &Path, patches: &[crate::cargo::UnusedPatch]) -> String {
+    let list: Vec<String> = patches
+        .iter()
+        .map(|p| {
+            format!(
+                "  `{}`: {} in the local clone, but {} locked from git",
+                p.package, p.patched, p.locked
+            )
+        })
+        .collect();
+    format!(
+        "in {}, cargo didn't use the local clone of:\n{}\n\
+         it would check against the git copies instead, even after relocking them; \
+         a version requirement on them likely excludes the local version",
+        dir.display(),
+        list.join("\n")
+    )
 }
 
 impl Error {

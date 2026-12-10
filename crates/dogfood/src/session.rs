@@ -42,6 +42,16 @@ pub enum Event {
         workspace: Option<PathBuf>,
         patched: usize,
     },
+    /// To resolve, packages (`name@version`) were updated in the lock of
+    /// the project's root workspace, or of `workspace`: a newer requirement
+    /// on each conflicted with its locked version. `kept` says whether the
+    /// lock keeps the update (a check against local clones restores it).
+    LockUpdated {
+        project: String,
+        workspace: Option<PathBuf>,
+        packages: Vec<String>,
+        kept: bool,
+    },
     /// The check passed.
     Checked {
         project: String,
