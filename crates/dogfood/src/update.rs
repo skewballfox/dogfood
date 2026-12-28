@@ -179,7 +179,8 @@ impl Dogfood {
                     .map_or_default(|p| format!(" (stopped at {p})"))
             )));
         }
-        let mut chain = self.discover(&leaf)?;
+        let mut chain =
+            Chain::discover_with(&leaf, &self.config, &self.registry, &self.cargo, observer)?;
         observer.on(Event::Discovered {
             projects: chain.projects.iter().map(|p| p.name.clone()).collect(),
         });
@@ -288,7 +289,7 @@ impl Dogfood {
         }
         let roots: Vec<_> = journal.projects.iter().map(|e| e.root.clone()).collect();
         let parents = journal.projects.iter().map(|e| e.parents.clone()).collect();
-        let mut chain = Chain::from_parts(&roots, parents, &self.cargo)?;
+        let mut chain = Chain::from_parts_with(&roots, parents, &self.cargo, observer)?;
         self.run(&mut chain, &mut journal, &path, observer)
     }
 
@@ -410,7 +411,8 @@ impl Dogfood {
         journal.save(path)?;
 
         // Reload: integrating may have changed the dependencies.
-        chain.projects[i] = Project::load(&chain.projects[i].root, &self.cargo)?;
+        let root = chain.projects[i].root.clone();
+        chain.projects[i] = Project::load_all(&[root], &self.cargo, observer)?.remove(0);
         let patches = path_patches(chain, i)?;
         let project = &chain.projects[i];
         if let Some(stop) = self.check(project, None, &patches, false, observer)? {
@@ -460,7 +462,13 @@ impl Dogfood {
             patched: patches.len(),
         });
         let at = workspace.map_or_else(|| At::root(&project.root), |w| w.at(&project.root));
-        let report = self.cargo.check(at, patches, keep_lock)?;
+        let report = self.cargo.check_with(at, patches, keep_lock, &mut |line| {
+            observer.on(Event::CargoOutput {
+                project: project.name.clone(),
+                workspace: rel.clone(),
+                line: line.to_owned(),
+            });
+        })?;
         if !report.updated.is_empty() {
             observer.on(Event::LockUpdated {
                 project: project.name.clone(),

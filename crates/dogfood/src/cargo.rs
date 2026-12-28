@@ -4,9 +4,10 @@
 //! stable, and `cargo metadata` and `--message-format=json` are the
 //! supported machine interfaces.
 
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cargo_metadata::{Message, Metadata, MetadataCommand, diagnostic::DiagnosticLevel};
 
@@ -189,6 +190,34 @@ impl Cargo {
         metadata
     }
 
+    /// [`metadata`](Self::metadata) for each of `workspaces`, several at a
+    /// time; the results are in the same order.
+    pub(crate) fn metadata_all(&self, workspaces: &[At<'_>]) -> Vec<Result<Metadata>> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(workspaces.len());
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(at) = workspaces.get(i) else {
+                    return done;
+                };
+                done.push((i, self.metadata(*at)));
+            }
+        };
+        let mut results: Vec<_> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().expect("loading metadata doesn't panic"))
+                .collect()
+        });
+        results.sort_by_key(|(i, _)| *i);
+        results.into_iter().map(|(_, r)| r).collect()
+    }
+
     /// Check the workspace `at` builds, with `patches` applied: with its own
     /// `check-args`, else (the root workspace) the project's, else
     /// `cargo.check-args`.
@@ -214,10 +243,22 @@ impl Cargo {
     /// a patch replaces a package cargo still resolves from git
     /// ([`Error::UnusedPatch`]).
     pub fn check(&self, at: At<'_>, patches: &[PathPatch], keep_lock: bool) -> Result<CheckReport> {
+        self.check_with(at, patches, keep_lock, &mut |_| {})
+    }
+
+    /// [`check`](Self::check), passing each line cargo writes to stderr to
+    /// `on_line` as it is written.
+    pub(crate) fn check_with(
+        &self,
+        at: At<'_>,
+        patches: &[PathPatch],
+        keep_lock: bool,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<CheckReport> {
         let dir = at.dir();
         let guard = LockGuard::new(&dir)?;
         let keep = keep_lock && patches.is_empty() && guard.original.is_some();
-        let report = self.check_relocked(at, &dir, patches);
+        let report = self.check_relocked(at, &dir, patches, on_line);
         let restored = if keep { Ok(()) } else { guard.restore() };
         let report = report?;
         restored?;
@@ -225,7 +266,13 @@ impl Cargo {
     }
 
     /// [`check`](Self::check), but for restoring the lock.
-    fn check_relocked(&self, at: At<'_>, dir: &Path, patches: &[PathPatch]) -> Result<CheckReport> {
+    fn check_relocked(
+        &self,
+        at: At<'_>,
+        dir: &Path,
+        patches: &[PathPatch],
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<CheckReport> {
         let replaced: BTreeSet<&str> = patches.iter().map(|p| p.package.as_str()).collect();
         let mut relock = !patches.is_empty();
         // Packages to update before the next try, and those tried.
@@ -243,7 +290,7 @@ impl Cargo {
             };
             specs.extend(conflicted.iter().cloned());
             if !specs.is_empty() {
-                let out = self.update(at, dir, patches, &specs)?;
+                let out = self.update(at, dir, patches, &specs, on_line)?;
                 if !out.success {
                     if let Some(spec) = next_conflict(&out.stderr, &mut tried) {
                         conflicted.push(spec);
@@ -258,7 +305,7 @@ impl Cargo {
                 }
             }
             relock = false;
-            let report = self.run_check(at, dir, patches)?;
+            let report = self.run_check(at, dir, patches, on_line)?;
             if !patches.is_empty() {
                 unused_patches(dir, &replaced, &report.stderr)?;
             }
@@ -280,11 +327,13 @@ impl Cargo {
         dir: &Path,
         patches: &[PathPatch],
         specs: &[String],
+        on_line: &mut dyn FnMut(&str),
     ) -> Result<CheckReport> {
         let mut cmd = Command::new(&self.config.program);
         cmd.current_dir(dir)
             .arg("update")
-            .envs(self.env(at.project));
+            .envs(self.env(at.project))
+            .stdin(Stdio::null());
         for p in patches {
             cmd.arg("--config").arg(p.config_arg());
         }
@@ -292,19 +341,17 @@ impl Cargo {
             cmd.arg("-p").arg(spec);
         }
         tracing::debug!(?cmd, "relocking");
-        let out = cmd
-            .output()
-            .map_err(|e| Error::io(&self.config.program, e))?;
-        Ok(CheckReport {
-            success: out.status.success(),
-            errors: Vec::new(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            updated: Vec::new(),
-        })
+        self.run(cmd, on_line)
     }
 
     /// One `cargo check` (or the configured command) in the workspace `at`.
-    fn run_check(&self, at: At<'_>, dir: &Path, patches: &[PathPatch]) -> Result<CheckReport> {
+    fn run_check(
+        &self,
+        at: At<'_>,
+        dir: &Path,
+        patches: &[PathPatch],
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<CheckReport> {
         let mut cmd = Command::new(&self.config.program);
         let args = self
             .workspace_config(at.project, at.workspace)
@@ -318,48 +365,64 @@ impl Cargo {
         cmd.current_dir(dir)
             .args(args)
             .arg("--message-format=json-diagnostic-rendered-ansi")
-            .envs(self.env(at.project))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .envs(self.env(at.project));
         for p in patches {
             cmd.arg("--config").arg(p.config_arg());
         }
         tracing::debug!(?cmd, "checking");
+        self.run(cmd, on_line)
+    }
+
+    /// Run `cmd`, passing on each line of its stderr as it is written, and
+    /// collecting the compiler errors from its stdout.
+    fn run(&self, mut cmd: Command, on_line: &mut dyn FnMut(&str)) -> Result<CheckReport> {
+        let failed = |e| Error::io(&self.config.program, e);
         let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| Error::io(&self.config.program, e))?;
-        let stderr = child.stderr.take().map(|mut s| {
-            std::thread::spawn(move || {
-                let mut buf = String::new();
-                std::io::Read::read_to_string(&mut s, &mut buf).ok();
-                buf
-            })
-        });
-        let mut errors = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            for message in Message::parse_stream(BufReader::new(stdout)) {
-                let Ok(Message::CompilerMessage(m)) = message else {
-                    continue;
-                };
-                if matches!(
-                    m.message.level,
-                    DiagnosticLevel::Error | DiagnosticLevel::Ice
-                ) {
-                    errors.push(m.message.rendered.unwrap_or(m.message.message));
-                }
+            .map_err(failed)?;
+        // Both pipes are drained at once, so cargo never blocks on either.
+        let errors = child
+            .stdout
+            .take()
+            .map(|out| std::thread::spawn(move || compiler_errors(out)));
+        let mut stderr = String::new();
+        if let Some(pipe) = child.stderr.take() {
+            let mut pipe = BufReader::new(pipe);
+            let mut line = Vec::new();
+            while pipe.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let text = String::from_utf8_lossy(&line);
+                on_line(text.trim_end());
+                stderr.push_str(&text);
+                line.clear();
             }
         }
-        let status = child
-            .wait()
-            .map_err(|e| Error::io(&self.config.program, e))?;
-        let stderr = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+        let status = child.wait().map_err(failed)?;
         Ok(CheckReport {
             success: status.success(),
-            errors,
+            errors: errors.and_then(|h| h.join().ok()).unwrap_or_default(),
             stderr,
             updated: Vec::new(),
         })
     }
+}
+
+/// The rendered errors among cargo's JSON messages.
+fn compiler_errors(stdout: ChildStdout) -> Vec<String> {
+    let mut errors = Vec::new();
+    for message in Message::parse_stream(BufReader::new(stdout)) {
+        let Ok(Message::CompilerMessage(m)) = message else {
+            continue;
+        };
+        if matches!(
+            m.message.level,
+            DiagnosticLevel::Error | DiagnosticLevel::Ice
+        ) {
+            errors.push(m.message.rendered.unwrap_or(m.message.message));
+        }
+    }
+    errors
 }
 
 /// A lock's packages: `(name, version, source)`; none if there is no lock.

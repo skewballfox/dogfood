@@ -13,6 +13,8 @@ use crate::registry::Registry;
 /// Progress reported while working.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// Resolving a project's workspaces with cargo.
+    Loading { project: String },
     /// The chain was resolved, parents first.
     Discovered { projects: Vec<String> },
     /// Fetching a remote.
@@ -50,6 +52,13 @@ pub enum Event {
         project: String,
         workspace: Option<PathBuf>,
         patched: usize,
+    },
+    /// Cargo wrote `line` to stderr while checking (or first relocking) the
+    /// project's root workspace, or `workspace`. Sent as cargo runs.
+    CargoOutput {
+        project: String,
+        workspace: Option<PathBuf>,
+        line: String,
     },
     /// To resolve, packages (`name@version`) were updated in the lock of
     /// the project's root workspace, or of `workspace`: a newer requirement

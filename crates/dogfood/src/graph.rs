@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::git::Repo;
 use crate::project::{Project, main_branch};
 use crate::registry::Registry;
+use crate::session::{Observer, Quiet};
 use crate::url::RepoKey;
 
 /// A git dependency that is not part of the chain, and why.
@@ -53,40 +54,53 @@ impl Chain {
         registry: &Registry,
         cargo: &Cargo,
     ) -> Result<Self> {
+        Self::discover_with(leaf, config, registry, cargo, &mut Quiet)
+    }
+
+    /// [`discover`](Self::discover), reporting each project as it is loaded.
+    pub(crate) fn discover_with(
+        leaf: &Path,
+        config: &Config,
+        registry: &Registry,
+        cargo: &Cargo,
+        observer: &mut dyn Observer,
+    ) -> Result<Self> {
         let mut finder = Finder {
             config,
             registry,
             clones: None,
         };
-        let mut projects = vec![Project::load(leaf, cargo)?];
+        let mut projects = Project::load_all(&[leaf.to_owned()], cargo, observer)?;
         let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
         let mut skipped = Vec::new();
         let mut by_root: HashMap<PathBuf, usize> = HashMap::from([(projects[0].root.clone(), 0)]);
-        let mut queue = vec![0];
-        while let Some(i) = queue.pop() {
-            for (key, dep) in group_deps(&projects[i]) {
-                match finder.find(&projects[i], &key, &dep.shas)? {
-                    Ok(root) => {
-                        let parent = if let Some(&p) = by_root.get(&root) {
-                            p
-                        } else {
-                            projects.push(Project::load(&root, cargo)?);
-                            let p = projects.len() - 1;
-                            by_root.insert(root, p);
-                            queue.push(p);
-                            p
-                        };
-                        if parent != i {
-                            edges.insert((parent, i));
+        // Generation by generation, so that the parents found in each are
+        // loaded together.
+        let mut children = 0..1;
+        while !children.is_empty() {
+            let mut found = Vec::new();
+            for i in children {
+                for (key, dep) in group_deps(&projects[i]) {
+                    match finder.find(&projects[i], &key, &dep.shas)? {
+                        Ok(root) => {
+                            let parent = *by_root.entry(root).or_insert_with_key(|root| {
+                                found.push(root.clone());
+                                projects.len() + found.len() - 1
+                            });
+                            if parent != i {
+                                edges.insert((parent, i));
+                            }
                         }
+                        Err(reason) => skipped.push(Skipped {
+                            child: projects[i].name.clone(),
+                            url: dep.url,
+                            reason,
+                        }),
                     }
-                    Err(reason) => skipped.push(Skipped {
-                        child: projects[i].name.clone(),
-                        url: dep.url,
-                        reason,
-                    }),
                 }
             }
+            children = projects.len()..projects.len() + found.len();
+            projects.extend(Project::load_all(&found, cargo, observer)?);
         }
         Self::order(projects, &edges, skipped)
     }
@@ -96,12 +110,19 @@ impl Chain {
     /// # Errors
     /// A project cannot be loaded.
     pub fn from_parts(roots: &[PathBuf], parents: Vec<Vec<usize>>, cargo: &Cargo) -> Result<Self> {
-        let projects = roots
-            .iter()
-            .map(|r| Project::load(r, cargo))
-            .collect::<Result<_>>()?;
+        Self::from_parts_with(roots, parents, cargo, &mut Quiet)
+    }
+
+    /// [`from_parts`](Self::from_parts), reporting each project as it is
+    /// loaded.
+    pub(crate) fn from_parts_with(
+        roots: &[PathBuf],
+        parents: Vec<Vec<usize>>,
+        cargo: &Cargo,
+        observer: &mut dyn Observer,
+    ) -> Result<Self> {
         Ok(Self {
-            projects,
+            projects: Project::load_all(roots, cargo, observer)?,
             parents,
             skipped: Vec::new(),
         })

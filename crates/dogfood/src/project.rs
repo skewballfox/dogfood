@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::git::Repo;
 use crate::manifest::{GitEntry, Manifest};
+use crate::session::{Event, Observer, Quiet};
 use crate::url::{RepoKey, split_git_source};
 
 /// A workspace member.
@@ -182,10 +183,10 @@ fn patch_entries(manifest: &Path) -> Result<Vec<GitEntry>> {
         .collect())
 }
 
-/// The other cargo workspaces in the work tree at `root`: every tracked
-/// `Cargo.toml` below it with a `[workspace]` table, but those configured to
-/// be skipped, in path order.
-fn other_workspaces(repo: &Repo, root: &Path, cargo: &Cargo) -> Result<Vec<Workspace>> {
+/// The directories of the other cargo workspaces in the work tree at `root`,
+/// relative to it: every tracked `Cargo.toml` below it with a `[workspace]`
+/// table, but those configured to be skipped, in path order.
+fn other_workspaces(repo: &Repo, root: &Path, cargo: &Cargo) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for file in repo.tracked_files()? {
         if file.file_name().is_none_or(|n| n != "Cargo.toml") {
@@ -199,33 +200,33 @@ fn other_workspaces(repo: &Repo, root: &Path, cargo: &Cargo) -> Result<Vec<Works
         // A manifest that doesn't parse is cargo's to report, if it's built.
         let is_root =
             toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("workspace"));
-        if !is_root || cargo.workspace_config(root, rel).is_some_and(|w| w.skip) {
-            continue;
+        if is_root && cargo.workspace_config(root, rel).is_none_or(|w| !w.skip) {
+            found.push(rel.to_owned());
         }
-        let at = At {
-            project: root,
-            workspace: rel,
-        };
-        found.push(match cargo.metadata(at) {
-            Ok(metadata) => {
-                let resolved = resolve(&metadata, &at.dir());
-                Workspace {
-                    rel: rel.to_owned(),
-                    git_deps: resolved.git_deps,
-                    manifests: resolved.manifests,
-                    unresolved: None,
-                }
-            }
-            Err(e) => Workspace {
-                rel: rel.to_owned(),
-                git_deps: Vec::new(),
-                manifests: vec![manifest],
-                unresolved: Some(e.to_string()),
-            },
-        });
     }
-    found.sort_by(|a, b| a.rel.cmp(&b.rel));
+    found.sort();
     Ok(found)
+}
+
+fn load_workspace(at: At<'_>, metadata: Result<Metadata>) -> Workspace {
+    let rel = at.workspace.to_owned();
+    match metadata {
+        Ok(metadata) => {
+            let resolved = resolve(&metadata, &at.dir());
+            Workspace {
+                rel,
+                git_deps: resolved.git_deps,
+                manifests: resolved.manifests,
+                unresolved: None,
+            }
+        }
+        Err(e) => Workspace {
+            rel,
+            git_deps: Vec::new(),
+            manifests: vec![at.dir().join("Cargo.toml")],
+            unresolved: Some(e.to_string()),
+        },
+    }
 }
 
 impl Project {
@@ -234,35 +235,77 @@ impl Project {
     /// # Errors
     /// It is not a git work tree with a cargo workspace at its root.
     pub fn load(path: &Path, cargo: &Cargo) -> Result<Self> {
-        let repo = Repo::open(path)?;
-        let root = repo.root().to_owned();
-        if !root.join("Cargo.toml").is_file() {
-            return Err(Error::Usage(format!(
-                "{} has no Cargo.toml at its root",
-                root.display()
-            )));
+        Ok(Self::load_all(&[path.to_owned()], cargo, &mut Quiet)?.remove(0))
+    }
+
+    /// [`load`](Self::load) the project at each of `paths`, in that order.
+    /// Cargo resolves their workspaces several at a time.
+    pub(crate) fn load_all(
+        paths: &[PathBuf],
+        cargo: &Cargo,
+        observer: &mut dyn Observer,
+    ) -> Result<Vec<Self>> {
+        let mut opened = Vec::new();
+        for path in paths {
+            let repo = Repo::open(path)?;
+            let root = repo.root().to_owned();
+            if !root.join("Cargo.toml").is_file() {
+                return Err(Error::Usage(format!(
+                    "{} has no Cargo.toml at its root",
+                    root.display()
+                )));
+            }
+            let name = root.file_name().map_or_else(
+                || root.to_string_lossy().into_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            observer.on(Event::Loading {
+                project: name.clone(),
+            });
+            let others = other_workspaces(&repo, &root, cargo)?;
+            opened.push((name, root, repo, others));
         }
-        let Resolved {
-            packages,
-            git_deps,
-            manifests,
-            registry_deps,
-        } = resolve(&cargo.metadata(At::root(&root))?, &root);
-        let workspaces = other_workspaces(&repo, &root, cargo)?;
-        let name = root.file_name().map_or_else(
-            || root.to_string_lossy().into_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        Ok(Self {
-            name,
-            root,
-            repo,
-            packages,
-            git_deps,
-            manifests,
-            registry_deps,
-            workspaces,
-        })
+        // Each project's root workspace, followed by its others.
+        let workspaces: Vec<At<'_>> = opened
+            .iter()
+            .flat_map(|(_, root, _, others)| {
+                std::iter::once(At::root(root)).chain(others.iter().map(|rel| At {
+                    project: root,
+                    workspace: rel,
+                }))
+            })
+            .collect();
+        let mut metadata = cargo.metadata_all(&workspaces).into_iter();
+        let mut resolved = Vec::new();
+        for (_, root, _, others) in &opened {
+            let own = metadata.next().expect("one result per workspace")?;
+            let others: Vec<_> = others
+                .iter()
+                .zip(metadata.by_ref())
+                .map(|(rel, m)| {
+                    let at = At {
+                        project: root,
+                        workspace: rel,
+                    };
+                    load_workspace(at, m)
+                })
+                .collect();
+            resolved.push((resolve(&own, root), others));
+        }
+        Ok(opened
+            .into_iter()
+            .zip(resolved)
+            .map(|((name, root, repo, _), (own, workspaces))| Self {
+                name,
+                root,
+                repo,
+                packages: own.packages,
+                git_deps: own.git_deps,
+                manifests: own.manifests,
+                registry_deps: own.registry_deps,
+                workspaces,
+            })
+            .collect())
     }
 
     /// Every spelling under which this project's repository is known: the

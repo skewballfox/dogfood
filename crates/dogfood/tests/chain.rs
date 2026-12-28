@@ -1783,3 +1783,66 @@ fn a_soft_merge_with_commits_on_top_is_kept_and_reported() {
         "1"
     );
 }
+
+/// A stand-in for cargo that, for `check`, writes a line and then waits for
+/// `seen` to exist before it finishes; anything else goes to cargo.
+fn cargo_waiting_for(dir: &Path, seen: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let program = dir.join("waiting-cargo");
+    write(
+        &program,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = check ] || exec cargo \"$@\"\necho first >&2\n\
+             for _ in $(seq 100); do [ -e '{}' ] && exit 0; sleep 0.1; done\n\
+             echo 'nobody saw the first line' >&2\nexit 1\n",
+            seen.display()
+        ),
+    );
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+#[test]
+fn progress_is_reported_as_it_happens() {
+    use dogfood::Event;
+    let mut f = Fixture::chain();
+    let dir = tempfile::tempdir().unwrap();
+    let seen = dir.path().join("seen");
+    let program = cargo_waiting_for(dir.path(), &seen);
+    f.reconfigure(|config| config.cargo.program = program.to_str().unwrap().into());
+
+    let options = UpdateOptions {
+        push: false,
+        ..UpdateOptions::default()
+    };
+    let mut events = Vec::new();
+    let outcome = f
+        .dogfood
+        .update(&f.repo("c"), options, &mut |e| {
+            // Lets the check finish: it fails unless this line arrives while
+            // it is still running.
+            if matches!(&e, Event::CargoOutput { line, .. } if line == "first") {
+                write(&seen, "");
+            }
+            events.push(e);
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Stopped {
+                reason: StopReason::Paused,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    // The leaf is announced before anything else, then the parents found in
+    // it (`a` too: `c` resolves it through `b`), before the chain is known.
+    let loading: Vec<_> = events
+        .iter()
+        .take_while(|e| !matches!(e, Event::Discovered { .. }))
+        .collect();
+    let load = |p: &str| Event::Loading { project: p.into() };
+    assert_eq!(loading, [&load("c"), &load("a"), &load("b")]);
+}

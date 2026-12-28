@@ -5,6 +5,7 @@
 //! `dogfood` library.
 
 use std::fmt::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -197,7 +198,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     squash,
                 })
             };
-            update(&dogfood, &cwd, run)
+            // Log lines would run into the status line.
+            update(&dogfood, &cwd, run, StatusLine::new(cli.verbose == 0))
         }
         Command::Abort { force } => abort(&dogfood, &cwd, force),
         Command::Status => {
@@ -243,8 +245,63 @@ enum UpdateRun {
     Start(UpdateOptions),
 }
 
-fn update(dogfood: &Dogfood, cwd: &Path, run: UpdateRun) -> Result<ExitCode> {
-    let mut print = |e: Event| println!("{}", describe(&e));
+/// The latest line of cargo's output, kept at the bottom of the terminal
+/// until something is printed over it. Shown only when stderr is a terminal.
+struct StatusLine {
+    enabled: bool,
+    shown: bool,
+}
+
+impl StatusLine {
+    fn new(wanted: bool) -> Self {
+        let dumb = std::env::var_os("TERM").is_none_or(|t| t == "dumb");
+        Self {
+            enabled: wanted && !dumb && std::io::stderr().is_terminal(),
+            shown: false,
+        }
+    }
+
+    fn show(&mut self, line: &str) {
+        if self.enabled && !line.trim().is_empty() {
+            let line = line.replace(char::is_control, " ");
+            // With wrapping off, a long line is cut at the terminal's edge.
+            Self::write(&format!("\r\x1b[K\x1b[?7l{line}\x1b[?7h"));
+            self.shown = true;
+        }
+    }
+
+    fn clear(&mut self) {
+        if std::mem::take(&mut self.shown) {
+            Self::write("\r\x1b[K");
+        }
+    }
+
+    fn write(text: &str) {
+        // Losing progress output is no reason to fail.
+        std::io::stderr().write_all(text.as_bytes()).ok();
+    }
+}
+
+impl Drop for StatusLine {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn update(
+    dogfood: &Dogfood,
+    cwd: &Path,
+    run: UpdateRun,
+    mut status_line: StatusLine,
+) -> Result<ExitCode> {
+    let mut print = |e: Event| {
+        if let Event::CargoOutput { line, .. } = &e {
+            status_line.show(line);
+        } else {
+            status_line.clear();
+            println!("{}", describe(&e));
+        }
+    };
     let outcome = match run {
         UpdateRun::DryRun { strategy, pin_only } => {
             let mut status = dogfood.status(cwd, strategy)?;
@@ -258,6 +315,7 @@ fn update(dogfood: &Dogfood, cwd: &Path, run: UpdateRun) -> Result<ExitCode> {
         UpdateRun::Continue(options) => dogfood.resume_with(cwd, options, &mut print)?,
         UpdateRun::Start(options) => dogfood.update(cwd, options, &mut print)?,
     };
+    status_line.clear();
     Ok(render_outcome(&outcome, dogfood.config.resolve_lockfiles))
 }
 
@@ -326,6 +384,8 @@ fn short(sha: &str) -> &str {
 
 fn describe(e: &Event) -> String {
     match e {
+        Event::Loading { project } => format!("[{project}] loading"),
+        Event::CargoOutput { line, .. } => line.clone(),
         Event::Discovered { projects } => format!("chain: {}", projects.join(" -> ")),
         Event::Fetching { project, remote } => format!("[{project}] fetching {remote}"),
         Event::UpToDate { project } => format!("[{project}] already up to date"),
