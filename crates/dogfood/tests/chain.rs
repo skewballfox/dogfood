@@ -1010,6 +1010,7 @@ fn lock_conflicts_are_resolved_while_merging() {
 fn continue_finishes_a_rebase_left_on_a_code_conflict(resolve_lockfiles: bool) {
     let mut f = Fixture::chain();
     f.dogfood.config.resolve_lockfiles = resolve_lockfiles;
+    f.dogfood.config.soft_rebase = false;
     let upstream = f.land_upstream(
         "a",
         &[(
@@ -1536,5 +1537,249 @@ fn a_shared_dependency_the_lock_holds_too_old_is_updated() {
                 if project == "c" && packages == &["shared@1.0.0".to_owned()]
         )),
         "{events:?}"
+    );
+}
+
+/// Give `a`'s branch two more commits that each change `value`, which
+/// upstream changes too: a rebase would stop at both.
+fn conflict_twice(f: &Fixture) -> PathBuf {
+    let a = f.repo("a");
+    for (n, message) in [(10, "ten"), (20, "twenty")] {
+        write(
+            &a.join("src/value.rs"),
+            &format!("pub fn value() -> u32 {{ {n} }}\n"),
+        );
+        commit_all(&a, message);
+    }
+    git(&a, &["push", "-q", "origin", "feat-a"]);
+    f.land_upstream(
+        "a",
+        &[("src/value.rs", "pub fn value() -> u32 { 1 + 1 }\n")],
+    );
+    a
+}
+
+fn resolve_value(a: &Path) {
+    write(
+        &a.join("src/value.rs"),
+        "pub fn value() -> u32 { 20 + 1 }\n",
+    );
+    git(a, &["add", "src/value.rs"]);
+}
+
+fn subjects(repo: &Path) -> String {
+    git(repo, &["log", "--reverse", "--format=%s", "main..HEAD"])
+}
+
+#[test]
+fn a_rebase_that_conflicts_becomes_one_merge_then_replays() {
+    let f = Fixture::chain();
+    let a = conflict_twice(&f);
+    let mut events = Vec::new();
+    let outcome = f
+        .dogfood
+        .update(&f.repo("c"), UpdateOptions::default(), &mut |e| {
+            events.push(e);
+        })
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Stopped {
+            project: "a".into(),
+            reason: StopReason::Conflict {
+                files: vec![PathBuf::from("src/value.rs")]
+            }
+        }
+    );
+    assert!(a.join(".git/MERGE_HEAD").exists());
+
+    resolve_value(&a);
+    let mut events = Vec::new();
+    let outcome = f
+        .dogfood
+        .resume(&f.repo("c"), &mut |e| events.push(e))
+        .unwrap();
+    let Outcome::Finished { published } = outcome else {
+        panic!("stopped again: {outcome:?}")
+    };
+    // One stop, and every commit is still there, with its own changes.
+    assert_eq!(subjects(&a), "add extra\nten\ntwenty");
+    assert_eq!(
+        git(&a, &["show", "HEAD~1:src/value.rs"]),
+        "pub fn value() -> u32 { 10 }"
+    );
+    assert_eq!(
+        git(&a, &["show", "HEAD:src/value.rs"]),
+        "pub fn value() -> u32 { 20 + 1 }"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            dogfood::Event::Rebuilt { project, squashed: false, result }
+                if project == "a" && result.commits.len() == 3
+        )),
+        "{events:?}"
+    );
+    // It had been pushed, so this took a force push.
+    assert_eq!(f.remote_branch("a", "feat-a"), published[0].1);
+    assert_eq!(git(&a, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_soft_merge_committed_by_hand_is_replayed() {
+    let f = Fixture::chain();
+    let a = conflict_twice(&f);
+    assert!(matches!(f.update(), Outcome::Stopped { .. }));
+    resolve_value(&a);
+    git(&a, &["commit", "-q", "--no-edit"]);
+    let outcome = f.dogfood.resume(&f.repo("c"), &mut Quiet).unwrap();
+    assert!(matches!(outcome, Outcome::Finished { .. }), "{outcome:?}");
+    assert_eq!(subjects(&a), "add extra\nten\ntwenty");
+}
+
+#[test]
+fn aborting_a_soft_rebase_restores_the_branch() {
+    let f = Fixture::chain();
+    let a = conflict_twice(&f);
+    let before = f.head("a");
+    assert!(matches!(f.update(), Outcome::Stopped { .. }));
+    f.dogfood.abort(&f.repo("c"), false).unwrap();
+    assert_eq!(f.head("a"), before);
+    assert_eq!(git(&a, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn squash_makes_one_projects_branch_a_single_commit() {
+    let f = Fixture::chain();
+    let a = conflict_twice(&f);
+    let b_commits = subjects(&f.repo("b"));
+    let options = UpdateOptions {
+        squash: vec!["a".into()],
+        ..UpdateOptions::default()
+    };
+    let outcome = f.dogfood.update(&f.repo("c"), options, &mut Quiet).unwrap();
+    assert!(matches!(outcome, Outcome::Stopped { .. }), "{outcome:?}");
+    resolve_value(&a);
+    let outcome = f.dogfood.resume(&f.repo("c"), &mut Quiet).unwrap();
+    let Outcome::Finished { published } = outcome else {
+        panic!("stopped again: {outcome:?}")
+    };
+    assert_eq!(subjects(&a), "add extra");
+    assert_eq!(
+        git(&a, &["log", "-1", "--format=%B"]),
+        "add extra\n\nten\n\ntwenty"
+    );
+    assert_eq!(f.remote_branch("a", "feat-a"), published[0].1);
+    assert!(subjects(&f.repo("b")).starts_with(&b_commits));
+}
+
+#[test]
+fn squash_works_on_a_branch_that_is_up_to_date() {
+    let f = Fixture::chain();
+    let b = f.repo("b");
+    assert!(subjects(&b).lines().count() > 1);
+    let options = UpdateOptions {
+        squash: vec!["b".into()],
+        push: false,
+        ..UpdateOptions::default()
+    };
+    let outcome = f.dogfood.update(&f.repo("c"), options, &mut Quiet).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Stopped {
+                reason: StopReason::Paused,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(subjects(&b).lines().count(), 1);
+}
+
+#[test]
+fn squash_refuses_unknown_projects_and_shared_branches() {
+    let f = Fixture::chain();
+    let squash = |name: &str| UpdateOptions {
+        squash: vec![name.into()],
+        ..UpdateOptions::default()
+    };
+    let e = f
+        .dogfood
+        .update(&f.repo("c"), squash("nope"), &mut Quiet)
+        .unwrap_err();
+    assert!(e.to_string().contains("a, b, c"), "{e}");
+    assert!(f.dogfood.journal(&f.repo("c")).unwrap().is_none());
+
+    // Someone else's commit, pushed.
+    let a = f.repo("a");
+    write(&a.join("NOTES"), "theirs\n");
+    git(&a, &["add", "-A"]);
+    git(
+        &a,
+        &["commit", "-q", "--author=X <x@example.com>", "-m", "theirs"],
+    );
+    git(&a, &["push", "-q", "origin", "feat-a"]);
+    let before = f.head("a");
+    let outcome = f
+        .dogfood
+        .update(&f.repo("c"), squash("a"), &mut Quiet)
+        .unwrap();
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Stopped { reason: StopReason::Failed { message }, .. }
+                if message.contains("someone else")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(f.head("a"), before);
+}
+
+#[test]
+fn a_branch_without_commits_leaves_mains_merges_alone() {
+    let f = Fixture::chain();
+    let a = f.repo("a");
+    git(&a, &["switch", "-q", "main"]);
+    git(&a, &["switch", "-q", "-c", "side"]);
+    commit_all_new(&a, "SIDE");
+    git(&a, &["switch", "-q", "main"]);
+    git(&a, &["merge", "-q", "--no-ff", "--no-edit", "side"]);
+    git(&a, &["push", "-q", "origin", "main"]);
+    let main = f.head("a");
+    git(&a, &["switch", "-q", "-c", "fresh", "main~1"]);
+    let options = UpdateOptions {
+        strategy: dogfood::Strategy::Soft,
+        push: false,
+        ..UpdateOptions::default()
+    };
+    f.dogfood.update(&a, options, &mut Quiet).unwrap();
+    assert_eq!(f.head("a"), main);
+}
+
+fn commit_all_new(dir: &Path, file: &str) {
+    write(&dir.join(file), "x\n");
+    commit_all(dir, file);
+}
+
+#[test]
+fn a_soft_merge_with_commits_on_top_is_kept_and_reported() {
+    let f = Fixture::chain();
+    let a = conflict_twice(&f);
+    assert!(matches!(f.update(), Outcome::Stopped { .. }));
+    resolve_value(&a);
+    git(&a, &["commit", "-q", "--no-edit"]);
+    commit_all_new(&a, "FIX");
+    let mut events = Vec::new();
+    let outcome = f
+        .dogfood
+        .resume(&f.repo("c"), &mut |e| events.push(e))
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Finished { .. }), "{outcome:?}");
+    let kept = |e: &dogfood::Event| matches!(e, dogfood::Event::MergeKept { project, .. } if project == "a");
+    assert!(events.iter().any(kept), "{events:?}");
+    assert_eq!(
+        git(&a, &["rev-list", "--merges", "--count", "main..HEAD"]),
+        "1"
     );
 }

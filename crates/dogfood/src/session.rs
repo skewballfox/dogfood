@@ -35,6 +35,15 @@ pub enum Event {
         path: PathBuf,
         took: fmtmerge::Side,
     },
+    /// The merged branch's commits were replayed onto main (or `squashed`
+    /// into one), ending at the same tree.
+    Rebuilt {
+        project: String,
+        squashed: bool,
+        result: softrebase::Rebuilt,
+    },
+    /// The branch's commits couldn't be replayed, so it stays merged.
+    MergeKept { project: String, reason: String },
     /// Checking the project builds (its root workspace, or `workspace`, one
     /// of its others); `patched` packages come from local clones.
     Checking {

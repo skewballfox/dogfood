@@ -24,6 +24,10 @@ pub enum Strategy {
     Rebase,
     /// Always merge.
     Merge,
+    /// As [`Auto`](Self::Auto), but where that would rebase, merge once and
+    /// then replay the branch's commits onto main, to end at exactly the
+    /// merged tree (see [`softrebase`]).
+    Soft,
 }
 
 /// User configuration, read from `$XDG_CONFIG_HOME/dogfood/config.toml`.
@@ -53,6 +57,10 @@ pub struct Config {
     /// takes the other side. Only for conflicts git has just stopped on, in
     /// languages [`fmtmerge`] knows.
     pub resolve_formatting: bool,
+    /// Under [`Strategy::Auto`], when a rebase stops on conflicts nothing
+    /// above settles, start over as [`Strategy::Soft`] does, so they are
+    /// resolved once rather than at every commit that hits them.
+    pub soft_rebase: bool,
     /// Per-project overrides, keyed by project name (its directory name).
     pub projects: BTreeMap<String, ProjectConfig>,
 }
@@ -93,6 +101,7 @@ impl Default for Config {
             cargo: CargoConfig::default(),
             resolve_lockfiles: true,
             resolve_formatting: true,
+            soft_rebase: true,
             projects: BTreeMap::new(),
         }
     }

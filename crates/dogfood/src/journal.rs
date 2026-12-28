@@ -22,7 +22,7 @@ pub enum Phase {
 }
 
 /// Options an update was started with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateOptions {
     /// How branches are brought up to date.
     pub strategy: Strategy,
@@ -33,6 +33,10 @@ pub struct UpdateOptions {
     /// chain as it stands.
     #[serde(default = "integrates")]
     pub integrate: bool,
+    /// Projects (by name) whose branches become a single commit on main:
+    /// their commits are only save points.
+    #[serde(default)]
+    pub squash: Vec<String>,
 }
 
 /// Journals written before [`UpdateOptions::integrate`] existed integrated.
@@ -46,6 +50,7 @@ impl Default for UpdateOptions {
             strategy: Strategy::Auto,
             push: true,
             integrate: true,
+            squash: Vec::new(),
         }
     }
 }
@@ -71,6 +76,9 @@ pub struct Entry {
     pub remote_before: Option<String>,
     /// How the branch is being brought up to date (`None` if it already was).
     pub strategy: Option<Strategy>,
+    /// Whether the branch is to become a single commit.
+    #[serde(default)]
+    pub squash: bool,
     /// Whether the branch now contains its main branch.
     pub integrated: bool,
     /// Whether it has passed its check against its parents' local work.
@@ -80,11 +88,12 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Whether publishing needs a force push (the branch was rebased after
-    /// it had been pushed).
+    /// Whether publishing needs a force push (the branch was rebased or
+    /// rebuilt after it had been pushed).
     #[must_use]
     pub fn rewrote_pushed_history(&self) -> bool {
-        self.strategy == Some(Strategy::Rebase) && self.remote_before.is_some()
+        matches!(self.strategy, Some(Strategy::Rebase | Strategy::Soft))
+            && self.remote_before.is_some()
     }
 }
 

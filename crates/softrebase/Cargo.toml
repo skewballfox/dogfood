@@ -1,0 +1,14 @@
+[package]
+name = "softrebase"
+description = "Rebase by merging once: resolve conflicts in one merge, then replay the branch's commits so they end at exactly that result"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tempfile.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -4,7 +4,8 @@
 //!
 //! 1. **Integrate.** Fetch, bring each feature branch up to date with its
 //!    project's main branch (rebasing when that is safe, merging
-//!    otherwise), then `cargo check` it with its ancestors patched to their
+//!    otherwise; a rebase that conflicts starts over as one merge, whose
+//!    commits are then replayed), then `cargo check` it with its ancestors patched to their
 //!    local clones. Nothing is pinned or pushed yet.
 //! 2. **Publish.** Once every project checks: for each project, repin its
 //!    dependencies on ancestors to the commits they were pushed at, check it
@@ -182,6 +183,7 @@ impl Dogfood {
         observer.on(Event::Discovered {
             projects: chain.projects.iter().map(|p| p.name.clone()).collect(),
         });
+        check_squash(&options, &chain)?;
         let mut projects = Vec::new();
         for (i, p) in chain.projects.iter().enumerate() {
             let branch = ready(p)?;
@@ -196,6 +198,7 @@ impl Dogfood {
                 main_ref: main.refname(),
                 remote_before: None,
                 strategy: None,
+                squash: options.squash.contains(&p.name),
                 integrated: false,
                 checked: false,
                 published: None,
@@ -399,6 +402,7 @@ impl Dogfood {
             {
                 return Ok(Some(stop));
             }
+            rebuild(project, &journal.projects[i], observer)?;
             fast_forward_local_main(repo, &main)?;
         }
         let entry = &mut journal.projects[i];
@@ -735,21 +739,11 @@ fn bring_up_to_date(
             )))
         };
     }
-    let mut fetched = Vec::new();
-    for remote in main.remote.iter().chain([&entry.push_remote]) {
-        if fetched.contains(remote) || repo.remote_url(remote)?.is_none() {
-            continue;
-        }
-        observer.on(Event::Fetching {
-            project: entry.name.clone(),
-            remote: remote.clone(),
-        });
-        repo.fetch(remote)?;
-        fetched.push(remote.clone());
-    }
+    fetch(repo, main, entry, observer)?;
     let main_sha = repo.resolve(&entry.main_ref)?;
     let head = repo.resolve("HEAD")?;
-    if repo.is_ancestor(&main_sha, &head)? {
+    let up_to_date = repo.is_ancestor(&main_sha, &head)?;
+    if up_to_date && !entry.squash {
         observer.on(Event::UpToDate {
             project: entry.name.clone(),
         });
@@ -767,27 +761,63 @@ fn bring_up_to_date(
         main,
         &main_sha,
         &head,
-        journal.options.strategy,
+        if entry.squash {
+            Strategy::Soft
+        } else {
+            journal.options.strategy
+        },
     )?;
+    if entry.squash && decision.strategy != Strategy::Soft {
+        return Err(Error::Usage(format!(
+            "{}: not squashing `{}`: {}",
+            entry.name, entry.branch, decision.reason
+        )));
+    }
     entry.strategy = Some(decision.strategy);
     entry.remote_before = decision.remote_sha;
-    let name = entry.name.clone();
     let main_ref = entry.main_ref.clone();
+    let message = format!("Merge {main_ref} into {}", entry.branch);
     journal.save(path)?;
-    observer.on(Event::Integrating {
-        project: name.clone(),
-        strategy: decision.strategy,
+    if up_to_date {
+        // Only to be squashed.
+        return Ok(None);
+    }
+    let integrating = |strategy, reason| Event::Integrating {
+        project: project.name.clone(),
+        strategy,
         onto: main_ref.clone(),
-        reason: decision.reason,
-    });
-    let result = match decision.strategy {
-        Strategy::Merge => repo.merge(
-            &main_sha,
-            &format!("Merge {main_ref} into {}", journal.projects[i].branch),
-        )?,
-        _ => repo.rebase(&main_sha)?,
+        reason,
     };
-    match result {
+    observer.on(integrating(decision.strategy, decision.reason));
+    let result = match decision.strategy {
+        Strategy::Merge => repo.merge(&main_sha, &message)?,
+        Strategy::Soft => merge_once(&project.root, &main_sha, &message)?,
+        Strategy::Rebase | Strategy::Auto => repo.rebase(&main_sha)?,
+    };
+    if !matches!(result, Integration::Conflict { .. }) {
+        return Ok(None);
+    }
+    let stop = finish_integration(&project.root, &project.name, settle, true, observer)?;
+    let Some(StopReason::Conflict { files }) = &stop else {
+        return Ok(stop);
+    };
+    if decision.strategy != Strategy::Rebase
+        || journal.options.strategy != Strategy::Auto
+        || !settle.by_merging
+    {
+        return Ok(stop);
+    }
+    // Start over with one merge, so each conflict is met only once. The
+    // journal goes first: from here on, a merge is what's expected.
+    let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
+    journal.projects[i].strategy = Some(Strategy::Soft);
+    journal.save(path)?;
+    repo.abort()?;
+    observer.on(integrating(
+        Strategy::Soft,
+        format!("rebasing conflicts in {}", files.join(", ")),
+    ));
+    match merge_once(&project.root, &main_sha, &message)? {
         Integration::Conflict { .. } => {
             finish_integration(&project.root, &project.name, settle, true, observer)
         }
@@ -795,13 +825,119 @@ fn bring_up_to_date(
     }
 }
 
-/// What [`finish_integration`] settles by itself.
+/// Fetch the remotes main lives on and the branch is pushed to.
+fn fetch(repo: &Repo, main: &MainBranch, entry: &Entry, observer: &mut dyn Observer) -> Result<()> {
+    let mut fetched = Vec::new();
+    for remote in main.remote.iter().chain([&entry.push_remote]) {
+        if fetched.contains(remote) || repo.remote_url(remote)?.is_none() {
+            continue;
+        }
+        observer.on(Event::Fetching {
+            project: entry.name.clone(),
+            remote: remote.clone(),
+        });
+        repo.fetch(remote)?;
+        fetched.push(remote.clone());
+    }
+    Ok(())
+}
+
+/// The merge a [`Strategy::Soft`] integration starts with. It goes through
+/// the git CLI, as replaying does, so that both merge files the same way.
+fn merge_once(root: &Path, main_sha: &str, message: &str) -> Result<Integration> {
+    let git = softrebase::Git::open(root)?.signing(false);
+    Ok(match git.merge(main_sha, Some(message))? {
+        softrebase::Merge::UpToDate => Integration::UpToDate,
+        softrebase::Merge::FastForwarded | softrebase::Merge::Merged => Integration::Applied,
+        softrebase::Merge::Conflicts(files) => Integration::Conflict { files },
+    })
+}
+
+/// Finish a [`Strategy::Soft`] integration once main is merged: replay the
+/// branch's commits, or squash them. Does nothing if that is already done.
+/// The merge stays if the user has committed more on top of it.
+fn rebuild(project: &Project, entry: &Entry, observer: &mut dyn Observer) -> Result<()> {
+    if entry.strategy != Some(Strategy::Soft) {
+        return Ok(());
+    }
+    let git = softrebase::Git::open(&project.root)?.signing(false);
+    let result = if entry.squash {
+        softrebase::squash(&git, &entry.main_ref, None)
+    } else {
+        let ours = matches!(
+            git.parents("HEAD")?.as_slice(),
+            [first, _] if *first == entry.original_head
+        );
+        // A branch with no commits was fast-forwarded: any merge at HEAD is
+        // main's own.
+        let repo = &project.repo;
+        let (head, main) = (repo.resolve("HEAD")?, repo.resolve(&entry.main_ref)?);
+        if repo.is_ancestor(&head, &main)? {
+            return Ok(());
+        }
+        if !ours {
+            // Replayed commits are new, so only a merge still has the old.
+            if repo.is_ancestor(&entry.original_head, &head)?
+                && !repo.is_ancestor(&entry.original_head, &main)?
+            {
+                observer.on(Event::MergeKept {
+                    project: entry.name.clone(),
+                    reason: "there are commits on top of it".into(),
+                });
+            }
+            return Ok(());
+        }
+        softrebase::replay(&git)
+    };
+    match result {
+        Ok(result) => observer.on(Event::Rebuilt {
+            project: entry.name.clone(),
+            squashed: entry.squash,
+            result,
+        }),
+        Err(softrebase::Error::Unsupported(reason)) if !entry.squash => {
+            observer.on(Event::MergeKept {
+                project: entry.name.clone(),
+                reason,
+            });
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Check the projects to squash are in the chain, and will be integrated.
+fn check_squash(options: &UpdateOptions, chain: &Chain) -> Result<()> {
+    if !options.integrate && !options.squash.is_empty() {
+        return Err(Error::Usage(
+            "squashing changes branches, which a pin-only update leaves alone".into(),
+        ));
+    }
+    for name in &options.squash {
+        if !chain.projects.iter().any(|p| p.name == *name) {
+            return Err(Error::Usage(format!(
+                "no project `{name}` to squash in the chain ({})",
+                chain
+                    .projects
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What is done about conflicts before stopping for them.
 #[derive(Clone, Copy)]
 struct Settle<'a> {
     /// Conflicted lock files, relocked with this cargo.
     lockfiles: Option<&'a Cargo>,
     /// Conflicted files one side only reformatted.
     formatting: bool,
+    /// What's left of a rebase's conflicts, by merging once instead.
+    by_merging: bool,
 }
 
 impl Dogfood {
@@ -809,6 +945,7 @@ impl Dogfood {
         Settle {
             lockfiles: self.config.resolve_lockfiles.then_some(&self.cargo),
             formatting: self.config.resolve_formatting,
+            by_merging: self.config.soft_rebase,
         }
     }
 }
@@ -999,7 +1136,7 @@ pub(crate) fn ready(project: &Project) -> Result<String> {
 
 fn strategy_name(s: Strategy) -> &'static str {
     match s {
-        Strategy::Merge => "merge",
+        Strategy::Merge | Strategy::Soft => "merge",
         Strategy::Rebase | Strategy::Auto => "rebase",
     }
 }
@@ -1029,15 +1166,23 @@ fn decide(
     let (strategy, reason) = match strategy {
         Strategy::Rebase => (Strategy::Rebase, "rebase requested".to_owned()),
         Strategy::Merge => (Strategy::Merge, "merge requested".to_owned()),
-        Strategy::Auto => auto(
-            repo,
-            branch,
-            push_remote,
-            main,
-            main_sha,
-            head,
-            remote_sha.as_deref(),
-        )?,
+        Strategy::Auto | Strategy::Soft => {
+            let (safe, reason) = auto(
+                repo,
+                branch,
+                push_remote,
+                main,
+                main_sha,
+                head,
+                remote_sha.as_deref(),
+            )?;
+            // Replaying rewrites history just as rebasing does.
+            if strategy == Strategy::Soft && safe == Strategy::Rebase {
+                (Strategy::Soft, reason)
+            } else {
+                (safe, reason)
+            }
+        }
     };
     Ok(Decision {
         strategy,

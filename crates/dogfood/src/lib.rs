@@ -17,6 +17,7 @@ pub mod url;
 pub use config::{Config, Paths, Strategy};
 pub use error::{Error, Result};
 pub use fmtmerge;
+pub use softrebase;
 pub mod cargo;
 pub mod graph;
 pub mod journal;

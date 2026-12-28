@@ -12,6 +12,7 @@ dgfd start -p a -b feat-a my-branch
 dgfd status                          # the chain, ahead/behind, what update would do
 dgfd update                          # integrate, check, then repin + commit + push
 dgfd update --no-push                # stop once everything checks
+dgfd update --squash a               # make a's branch one commit (its commits are save points)
 dgfd update --pin-only               # leave branches as they are: check, repin, commit, push
 dgfd update --continue               # after fixing the project it said to "start at"
 dgfd update --continue --no-push     # ... but pause again before publishing
@@ -33,13 +34,21 @@ dgfd link -p ../a                    # pick a clone when several match
    always stop). A conflicted file that one side only reformatted (layout,
    comment wrapping) takes the other side whole, as [fmtmerge](#layout)
    decides from a tree-sitter parse of the three versions; set
-   `resolve-formatting = false` to stop for those too.
+   `resolve-formatting = false` to stop for those too. If a rebase still
+   has conflicts, it starts over with [softrebase](#softrebase): one merge,
+   so you resolve them once, whose commits are then replayed onto main.
+   `--soft` always does that instead of rebasing, `--rebase` never does,
+   and neither does `soft-rebase = false`.
 2. **Publish** (parents first, only once every project checks): repin
    each child's git dependencies and `[patch]` entries on its ancestors to
    the commits they were pushed at, check it builds that way, commit
    `chore(deps): bump …` (with any fixes you made while stopped), and push.
    A rebased branch that had already been pushed is pushed with
    `--force-with-lease`.
+
+`--squash <project>` (repeatable) makes that project's branch a single
+commit on main. It's refused for a branch `update` would merge rather than
+rebase, such as one with someone else's commits.
 
 With `--pin-only`, step 1 skips the fetch and the rebase or merge: each
 branch stays where it is and is only checked. Use it to move pins after a
@@ -92,9 +101,10 @@ that), unless the repo has only one remote.
   main-remotes = ["upstream", "origin"]  # where main lives, in order
   fork-remote = "origin"                 # fallback push remote
   branch-prefix = "dgfd/"
-  strategy = "auto"                      # or "rebase" / "merge"
+  strategy = "auto"                      # or "rebase" / "merge" / "soft"
   resolve-lockfiles = true               # settle Cargo.lock conflicts while integrating
   resolve-formatting = true              # settle conflicts one side only reformatted
+  soft-rebase = true                     # rebase conflicts: merge once, then replay the commits
   [cargo]
   check-args = ["check", "--all-targets"]
 
@@ -147,6 +157,40 @@ config you already have, so commits are signed when `commit.gpgsign` is
 set. dgfd uses the same library in-process, but leaves the commits
 unsigned until it publishes (see below).
 
+## softrebase
+
+A rebase can stop on the same file at every commit that touches it. A merge
+stops once, but leaves a merge commit. `git softrebase` merges once, then
+replays the branch's commits onto main, in any repository (git 2.45+).
+
+```sh
+cargo install git-softrebase
+git softrebase main                # merge; if clean, replay the commits
+git softrebase --continue          # ... after resolving conflicts and `git add`
+git softrebase --squash main       # one commit instead (-m to name it)
+git softrebase HEAD^2              # replay a merge of main you've already made
+```
+
+The branch ends at exactly the merged tree, so the work tree doesn't change
+and what you tested still holds. Each commit keeps its message, author and
+its own changes. Where a commit conflicts with main:
+
+- If it's the same conflict you resolved in the merge, it takes your
+  resolution.
+- If a later commit changes the file again, your resolution only says how
+  the file ends up. The commit uses its own lines where the two conflict and
+  main's everywhere else, and the last commit to touch the file brings in
+  the resolution. Such a commit may not build alone; they're listed.
+
+Edits you made in the merge beyond its conflicts become a last commit,
+"Adapt to merged changes". Commits main already has are left out. Earlier
+merges of main into the branch are dissolved the same way; if it merged
+anything else, the merge commit is kept (`--squash` still works).
+
+Like `git rebase`, it rewrites the branch, so a pushed one needs a force
+push. It prints the command that undoes it. Use `git softrebase -h` for
+help: git looks for a man page with `--help`.
+
 ## Layout
 
 - `crates/dogfood`: the library. All logic lives here (`Dogfood::start`,
@@ -162,8 +206,12 @@ unsigned until it publishes (see below).
   default), each a grammar crate from crates.io, so no submodules; they
   need a C compiler. No git.
 
-Publish order: `lockmerge` and `fmtmerge`, `dogfood`, then
-`cargo-lockmerge` and `dgfd`.
+- `crates/softrebase`: replaying a merged branch's commits, or squashing
+  them (git CLI only).
+- `crates/git-softrebase`: its binary (`git softrebase`).
+
+Publish order: `lockmerge`, `fmtmerge` and `softrebase`, `dogfood`, then
+`cargo-lockmerge`, `git-softrebase` and `dgfd`.
 
 `cargo test` runs the end-to-end suite on throwaway repos.
 `cargo test -- --ignored` also checks that gix can fetch over HTTPS without

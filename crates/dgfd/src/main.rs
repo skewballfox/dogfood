@@ -4,6 +4,7 @@
 //! directory), parses flags and renders results; the work happens in the
 //! `dogfood` library.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -50,7 +51,7 @@ enum Command {
     Update {
         /// Continue a stopped update. A rebase or merge it stopped in is
         /// carried on once its conflicts are resolved and `git add`ed.
-        #[arg(long = "continue", conflicts_with_all = ["rebase", "merge", "dry_run", "pin_only"])]
+        #[arg(long = "continue", conflicts_with_all = ["rebase", "merge", "soft", "squash", "dry_run", "pin_only"])]
         resume: bool,
         /// Stop once everything checks, before repinning, committing and
         /// pushing; `--continue` later publishes. Nothing is repinned before
@@ -59,14 +60,23 @@ enum Command {
         #[arg(long)]
         no_push: bool,
         /// Always rebase.
-        #[arg(long, conflicts_with = "merge")]
+        #[arg(long, conflicts_with_all = ["merge", "soft"])]
         rebase: bool,
         /// Always merge.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "soft")]
         merge: bool,
+        /// Where a branch would be rebased, merge once and then replay its
+        /// commits onto main, so conflicts are resolved only once. Without
+        /// this, that's what a rebase that conflicts falls back to.
+        #[arg(long)]
+        soft: bool,
+        /// Make this project's branch a single commit on main, for commits
+        /// that are only save points. Can be repeated.
+        #[arg(long, value_name = "PROJECT", conflicts_with_all = ["pin_only", "dry_run"])]
+        squash: Vec<String>,
         /// Leave each branch where it is, without bringing it up to date
         /// with its main branch: only check, repin, commit and push.
-        #[arg(long, conflicts_with_all = ["rebase", "merge"])]
+        #[arg(long, conflicts_with_all = ["rebase", "merge", "soft"])]
         pin_only: bool,
         /// Show what would happen; change nothing.
         #[arg(long)]
@@ -161,6 +171,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             no_push,
             rebase,
             merge,
+            soft,
+            squash,
             pin_only,
             dry_run,
         } => {
@@ -168,6 +180,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 Strategy::Rebase
             } else if merge {
                 Strategy::Merge
+            } else if soft {
+                Strategy::Soft
             } else {
                 strategy_default
             };
@@ -180,6 +194,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     strategy,
                     push: !no_push,
                     integrate: !pin_only,
+                    squash,
                 })
             };
             update(&dogfood, &cwd, run)
@@ -219,7 +234,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
 }
 
 /// What `dgfd update` was asked to do.
-#[derive(Clone, Copy)]
 enum UpdateRun {
     /// Show what an update would do.
     DryRun { strategy: Strategy, pin_only: bool },
@@ -321,10 +335,10 @@ fn describe(e: &Event) -> String {
             onto,
             reason,
         } => {
-            let verb = if *strategy == Strategy::Merge {
-                "merging"
-            } else {
-                "rebasing onto"
+            let verb = match strategy {
+                Strategy::Merge => "merging",
+                Strategy::Soft => "merging, then replaying onto,",
+                Strategy::Rebase | Strategy::Auto => "rebasing onto",
             };
             format!("[{project}] {verb} {onto} ({reason})")
         }
@@ -370,6 +384,14 @@ fn describe(e: &Event) -> String {
                 path.display()
             )
         }
+        Event::Rebuilt {
+            project,
+            squashed,
+            result,
+        } => describe_rebuilt(project, *squashed, result),
+        Event::MergeKept { project, reason } => {
+            format!("[{project}] kept the merge commit: {reason}")
+        }
         Event::Repinned { project, parents } => {
             format!("[{project}] repinned {}", parents.join(", "))
         }
@@ -392,6 +414,36 @@ fn describe(e: &Event) -> String {
         Event::Signed { project, commits } => format!("[{project}] signed {commits} commit(s)"),
         Event::AlreadyPushed { project } => format!("[{project}] already pushed"),
     }
+}
+
+fn describe_rebuilt(
+    project: &str,
+    squashed: bool,
+    result: &dogfood::softrebase::Rebuilt,
+) -> String {
+    let mut out = if squashed {
+        format!(
+            "[{project}] squashed into {} commit(s)",
+            result.commits.len()
+        )
+    } else {
+        format!("[{project}] replayed {} commit(s)", result.commits.len())
+    };
+    for c in &result.commits {
+        for f in &c.interim {
+            let _ = write!(
+                out,
+                "\n  {} \"{}\" may not build alone: {} gets its resolution in a later commit",
+                short(&c.id),
+                c.subject,
+                f.display()
+            );
+        }
+    }
+    for subject in &result.dropped {
+        let _ = write!(out, "\n  left out, as it changes nothing now: {subject}");
+    }
+    out
 }
 
 /// A project, or one of its other workspaces: `bunsen`, `bunsen/validation`.
@@ -480,10 +532,10 @@ fn print_status(status: &dogfood::Status) {
             None => println!("  publishes to: unknown (set branch.<name>.pushRemote)"),
         }
         if let Some((strategy, reason)) = &p.plan {
-            let verb = if *strategy == Strategy::Merge {
-                "merge"
-            } else {
-                "rebase"
+            let verb = match strategy {
+                Strategy::Merge => "merge",
+                Strategy::Soft => "merge, then replay the commits",
+                Strategy::Rebase | Strategy::Auto => "rebase",
             };
             println!("  update would {verb}: {reason}");
         }
@@ -517,7 +569,14 @@ mod tests {
 
     #[test]
     fn continue_still_rejects_what_only_starts_an_update() {
-        for flag in ["--rebase", "--merge", "--pin-only", "--dry-run"] {
+        for flag in [
+            "--rebase",
+            "--merge",
+            "--soft",
+            "--squash=a",
+            "--pin-only",
+            "--dry-run",
+        ] {
             assert!(
                 Cli::try_parse_from(["dgfd", "update", "--continue", flag]).is_err(),
                 "{flag}"

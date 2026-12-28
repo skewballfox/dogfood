@@ -11,6 +11,7 @@ cargo_metadata.workspace = true
 git2.workspace = true
 fmtmerge.workspace = true
 lockmerge.workspace = true
+softrebase.workspace = true
 gix = { workspace = true, features = ["blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "status", "revision"] }
 petgraph.workspace = true
 serde.workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "git-softrebase"
+description = "`git softrebase`: rebase a branch resolving its conflicts once, or squash it onto main"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "git-softrebase"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+softrebase.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

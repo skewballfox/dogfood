@@ -56,6 +56,9 @@ pub enum Error {
     /// Comparing a conflicted file's sides failed.
     #[error(transparent)]
     Formatting(#[from] fmtmerge::Error),
+    /// Rebuilding a merged branch failed.
+    #[error(transparent)]
+    SoftRebase(#[from] softrebase::Error),
     /// The request does not make sense in the current state.
     #[error("{0}")]
     Usage(String),

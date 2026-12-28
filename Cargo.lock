@@ -494,6 +494,7 @@ dependencies = [
  "petgraph",
  "serde",
  "serde_json",
+ "softrebase",
  "tempfile",
  "thiserror",
  "toml",
@@ -688,6 +689,16 @@ dependencies = [
  "r-efi",
  "rand_core",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "git-softrebase"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "softrebase",
+ "tempfile",
 ]
 
 [[package]]
@@ -2916,6 +2927,14 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "softrebase"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

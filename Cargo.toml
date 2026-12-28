@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lockmerge", "crates/cargo-lockmerge", "crates/fmtmerge", "crates/dogfood", "crates/dgfd"]
+members = ["crates/lockmerge", "crates/cargo-lockmerge", "crates/fmtmerge", "crates/softrebase", "crates/git-softrebase", "crates/dogfood", "crates/dgfd"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ repository = "https://github.com/skewballfox/dogfood"
 dogfood = { path = "crates/dogfood", version = "0.1.0" }
 lockmerge = { path = "crates/lockmerge", version = "0.1.0" }
 fmtmerge = { path = "crates/fmtmerge", version = "0.1.0" }
+softrebase = { path = "crates/softrebase", version = "0.1.0" }
 anyhow = "1"
 cargo_metadata = "0.23"
 clap = { version = "4.6", features = ["derive"] }
