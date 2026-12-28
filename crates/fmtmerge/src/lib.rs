@@ -18,6 +18,9 @@
 //! only if its layout carries no meaning (not Python, say, unless its
 //! grammar's indentation tokens are compared too). Languages are cargo
 //! features; see [`Language`].
+//!
+//! Each grammar is a crate that ships its generated parser, so building one
+//! needs a C compiler. This crate knows nothing of git.
 
 mod error;
 pub mod lang;
